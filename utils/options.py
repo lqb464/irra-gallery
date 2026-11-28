@@ -32,28 +32,14 @@ def get_args():
                         help="freeze all original IRRA parameters and only train gallery_context")
     parser.add_argument("--disable_gallery_context", action="store_true",
                         help="disable the added gallery-context branch and its losses")
-    parser.add_argument("--disable_neighbor_expansion", action="store_true",
-                        help="disable image-neighbor expansion when building candidate sets")
-    parser.add_argument("--disable_memory_encoder", action="store_true",
-                        help="disable the query-conditioned Transformer memory encoder")
-    parser.add_argument("--disable_pair_projection", action="store_true",
-                        help="disable pairwise query-candidate feature projection")
-    parser.add_argument("--disable_confidence_loss", action="store_true",
-                        help="disable match_predictor focal loss supervision")
-    parser.add_argument("--disable_graph_context", action="store_true",
-                        help="disable k-NN graph convolution over candidates")
-    parser.add_argument("--disable_edge_gate", action="store_true",
-                        help="disable confidence-based edge gating in the candidate graph")
     parser.add_argument("--candidate_topk", type=int, default=10)
-    parser.add_argument("--neighbor_k", type=int, default=4)
-    parser.add_argument("--graph_topk", type=int, default=4)
+    parser.add_argument("--neighbor_k", type=int, default=0,
+                        help="number of image neighbours to expand each seed (0 = disabled)")
     parser.add_argument("--memory_layers", type=int, default=1)
-    parser.add_argument("--score_adjustment_weight", type=float, default=1.0)
+    parser.add_argument("--rerank_alpha", type=float, default=0.5,
+                        help="blend factor: adj = alpha*base + (1-alpha)*ctx_score")
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
-    parser.add_argument("--gallery_confidence_weight", type=float, default=1.0)
     parser.add_argument("--gallery_margin", type=float, default=0.2)
-    parser.add_argument("--focal_gamma", type=float, default=2.0)
-    parser.add_argument("--focal_alpha", type=float, default=0.25)
 
     ######################## loss settings ########################
     parser.add_argument("--loss_names", default='sdm+id+mlm', help="which loss to use ['mlm', 'cmpm', 'id', 'itc', 'sdm']")

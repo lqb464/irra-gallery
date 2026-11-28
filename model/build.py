@@ -24,18 +24,10 @@ class IRRA(nn.Module):
             self.gallery_context = GalleryContext(
                 embed_dim=self.embed_dim,
                 candidate_topk=args.candidate_topk,
-                neighbor_k=0 if getattr(args, 'disable_neighbor_expansion', False) else args.neighbor_k,
-                graph_topk=args.graph_topk,
+                neighbor_k=getattr(args, 'neighbor_k', 0),
                 memory_layers=args.memory_layers,
-                score_adjustment_weight=args.score_adjustment_weight,
+                rerank_alpha=getattr(args, 'rerank_alpha', 0.5),
                 margin=args.gallery_margin,
-                focal_gamma=args.focal_gamma,
-                focal_alpha=args.focal_alpha,
-                use_memory_encoder=not getattr(args, 'disable_memory_encoder', False),
-                use_pair_projection=not getattr(args, 'disable_pair_projection', False),
-                use_confidence_loss=not getattr(args, 'disable_confidence_loss', False),
-                use_graph_context=not getattr(args, 'disable_graph_context', False),
-                use_edge_gate=not getattr(args, 'disable_edge_gate', False),
             )
 
         if 'id' in args.loss_names:
@@ -181,14 +173,7 @@ class IRRA(nn.Module):
             )
             ret.update({
                 'gallery_rank_loss': gallery_losses['rank'] * self.args.gallery_loss_weight,
-                'gallery_confidence_loss': (
-                    gallery_losses['confidence'] * self.args.gallery_confidence_weight
-                ),
                 'gallery_candidate_count': gallery_losses['candidate_count'],
-                'gallery_delta_mean': gallery_losses['delta_mean'],
-                'gallery_delta_std': gallery_losses['delta_std'],
-                'gallery_delta_min': gallery_losses['delta_min'],
-                'gallery_delta_max': gallery_losses['delta_max'],
             })
 
         return ret
