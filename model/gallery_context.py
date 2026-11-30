@@ -27,26 +27,30 @@ class GalleryContext(nn.Module):
         candidate_topk: int = 8,
         neighbor_k: int = 4,
         memory_layers: int = 1,
-        rerank_alpha: float = 0.5,
+        rerank_alpha: float | str = "train",
         margin: float = 0.2,
     ) -> None:
         super().__init__()
         if candidate_topk < 1 or memory_layers < 1:
             raise ValueError("candidate_topk and memory_layers must be positive")
-        if not (0.0 <= rerank_alpha <= 1.0):
-            raise ValueError("rerank_alpha must be in [0, 1]")
         if embed_dim % 8:
             raise ValueError("embed_dim must be divisible by 8")
 
         self.candidate_topk = candidate_topk
         self.neighbor_k = neighbor_k
         self.margin = margin
-        # Logit so sigmoid(rerank_alpha_logit) stays in (0, 1) while training.
-        # The constructor value is only the starting point.
-        alpha0 = min(max(float(rerank_alpha), 1e-4), 1.0 - 1e-4)
-        self.rerank_alpha_logit = nn.Parameter(
-            torch.tensor(math.log(alpha0 / (1.0 - alpha0)))
-        )
+        if isinstance(rerank_alpha, str) and rerank_alpha.strip().lower() == "train":
+            # Logit initialized at 0.0 -> sigmoid(0.0) = 0.5, learned during training.
+            self.rerank_alpha_logit = nn.Parameter(torch.tensor(0.0))
+            self.register_buffer("_fixed_rerank_alpha", None)
+        else:
+            alpha_val = float(rerank_alpha)
+            if not (0.0 <= alpha_val <= 1.0):
+                raise ValueError("rerank_alpha must be 'train' or a float in [0, 1]")
+            self.rerank_alpha_logit = None
+            self.register_buffer(
+                "_fixed_rerank_alpha", torch.tensor(alpha_val, dtype=torch.float32)
+            )
 
         layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
@@ -66,6 +70,8 @@ class GalleryContext(nn.Module):
 
     @property
     def rerank_alpha(self) -> Tensor:
+        if self._fixed_rerank_alpha is not None:
+            return self._fixed_rerank_alpha
         return self.rerank_alpha_logit.sigmoid()
 
     def _blend(self, base: Tensor, ctx: Tensor) -> Tensor:

@@ -36,8 +36,8 @@ def get_args():
     parser.add_argument("--neighbor_k", type=int, default=0,
                         help="number of image neighbours to expand each seed (0 = disabled)")
     parser.add_argument("--memory_layers", type=int, default=1)
-    parser.add_argument("--rerank_alpha", type=float, default=0.5,
-                        help="initial blend factor; trained via sigmoid so it stays in (0, 1)")
+    parser.add_argument("--rerank_alpha", type=str, default="train",
+                        help="blend factor: 'train' (learnable, init 0.5) or fixed float in [0, 1]")
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--gallery_margin", type=float, default=0.2)
 
