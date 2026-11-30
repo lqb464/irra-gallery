@@ -7,11 +7,12 @@ After the CLIP backbone produces CLS/EOS embeddings, this module:
      sequence [query, cand_1, ..., cand_K] so tokens can attend to each other.
   3. Computes contextual cosine scores between the refined query vector q' and
      each refined candidate vector ci'.
-  4. Blends base and contextual scores:
+  4. Blends base and contextual scores with a learned alpha in (0, 1):
          adj_score = alpha * base_score + (1 - alpha) * ctx_score
   5. Trains with a pairwise softplus margin loss on the blended scores.
 """
 
+import math
 from typing import Dict, List
 
 import torch
@@ -39,8 +40,13 @@ class GalleryContext(nn.Module):
 
         self.candidate_topk = candidate_topk
         self.neighbor_k = neighbor_k
-        self.rerank_alpha = rerank_alpha
         self.margin = margin
+        # Logit so sigmoid(rerank_alpha_logit) stays in (0, 1) while training.
+        # The constructor value is only the starting point.
+        alpha0 = min(max(float(rerank_alpha), 1e-4), 1.0 - 1e-4)
+        self.rerank_alpha_logit = nn.Parameter(
+            torch.tensor(math.log(alpha0 / (1.0 - alpha0)))
+        )
 
         layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
@@ -57,6 +63,14 @@ class GalleryContext(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim)
         nn.init.eye_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+
+    @property
+    def rerank_alpha(self) -> Tensor:
+        return self.rerank_alpha_logit.sigmoid()
+
+    def _blend(self, base: Tensor, ctx: Tensor) -> Tensor:
+        alpha = self.rerank_alpha.to(dtype=base.dtype)
+        return alpha * base + (1.0 - alpha) * ctx
 
     @staticmethod
     def _normalize(x: Tensor) -> Tensor:
@@ -143,7 +157,7 @@ class GalleryContext(nn.Module):
             targets = (gallery_pids[cand_ids] == pids[row]).float()
 
             ctx = self._contextual_scores(text_features[row], cand_feats)
-            adj = self.rerank_alpha * base + (1.0 - self.rerank_alpha) * ctx
+            adj = self._blend(base, ctx)
 
             pos = adj[targets > 0.5]
             neg = adj[targets <= 0.5]
@@ -187,8 +201,6 @@ class GalleryContext(nn.Module):
             base = base_similarity[row, cand_ids]
 
             ctx = self._contextual_scores(text_features[row], cand_feats)
-            final_similarity[row, cand_ids] = (
-                self.rerank_alpha * base + (1.0 - self.rerank_alpha) * ctx
-            )
+            final_similarity[row, cand_ids] = self._blend(base, ctx)
 
         return final_similarity

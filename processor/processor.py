@@ -150,6 +150,11 @@ def do_train(start_epoch, args, model, train_loader, evaluator, optimizer,
 
         tb_writer.add_scalar('lr', scheduler.get_lr()[0], epoch)
         tb_writer.add_scalar('temperature', meter_scalar(ret['temperature']), epoch)
+        raw_model = model.module if hasattr(model, "module") else model
+        learned_alpha = None
+        if getattr(raw_model, "gallery_context_enabled", False):
+            learned_alpha = meter_scalar(raw_model.gallery_context.rerank_alpha)
+            tb_writer.add_scalar('rerank_alpha', learned_alpha, epoch)
         for k, v in meters.items():
             if v.count > 0 and (v.avg > 0 or k.startswith("gallery_delta_")):
                 tb_writer.add_scalar(k, v.avg, epoch)
@@ -174,6 +179,8 @@ def do_train(start_epoch, args, model, train_loader, evaluator, optimizer,
             for key, meter in meters.items():
                 if meter.count and (meter.avg > 0 or key.startswith("gallery_delta_")):
                     parts.append(f"{key}={meter.avg:.4f}")
+            if learned_alpha is not None:
+                parts.append(f"rerank_alpha={learned_alpha:.4f}")
             logger.info(" | ".join(parts))
 
 
