@@ -28,6 +28,7 @@ class IRRA(nn.Module):
                 memory_layers=args.memory_layers,
                 rerank_alpha=getattr(args, 'rerank_alpha', 0.5),
                 margin=args.gallery_margin,
+                mask_mode=getattr(args, 'gallery_mask_mode', 'structured'),
             )
 
         if 'id' in args.loss_names:
@@ -94,20 +95,37 @@ class IRRA(nn.Module):
         return x[:, 0, :].float()
         # return x.float() # for CLIP ResNet visual model
 
+    def encode_image_tokens(self, image):
+        return self.base_model.encode_image(image)
+
     def encode_text(self, text):
         x = self.base_model.encode_text(text)
         return x[torch.arange(x.shape[0]), text.argmax(dim=-1)].float()
 
-    def rerank_similarity(self, text_features, image_features, base_similarity=None):
+    def encode_text_tokens(self, text):
+        return self.base_model.encode_text(text)
+
+    def rerank_similarity(
+        self,
+        text_tokens,
+        text_eot_indices,
+        gallery_tokens,
+        base_similarity=None,
+    ):
         if not self.gallery_context_enabled:
             return base_similarity
         if base_similarity is None:
+            t_feats = text_tokens[
+                torch.arange(text_tokens.shape[0], device=text_tokens.device),
+                text_eot_indices,
+            ].float()
+            i_feats = gallery_tokens[:, 0, :].float()
             base_similarity = (
-                nn.functional.normalize(text_features.float(), dim=-1)
-                @ nn.functional.normalize(image_features.float(), dim=-1).t()
+                nn.functional.normalize(t_feats, dim=-1)
+                @ nn.functional.normalize(i_feats, dim=-1).t()
             )
         return self.gallery_context.rerank_scores(
-            text_features, image_features, base_similarity
+            text_tokens, text_eot_indices, gallery_tokens, base_similarity
         )
 
     def forward(self, batch):
@@ -166,8 +184,9 @@ class IRRA(nn.Module):
 
         if self.gallery_context_enabled:
             gallery_losses = self.gallery_context.training_losses(
-                text_features=t_feats,
-                image_features=i_feats,
+                text_tokens=text_feats,
+                text_eot_indices=caption_ids.argmax(dim=-1),
+                image_tokens=image_feats,
                 pids=batch['pids'],
                 image_ids=batch.get('image_ids'),
             )

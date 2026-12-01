@@ -45,16 +45,26 @@ class Evaluator():
         self.txt_loader = txt_loader # query
         self.logger = logging.getLogger("IRRA.eval")
 
-    def _compute_embedding(self, model):
+    def _compute_embedding(self, model, return_tokens=False):
         model = model.eval()
         device = next(model.parameters()).device
 
         qids, gids, qfeats, gfeats = [], [], [], []
+        q_tokens, q_eot, g_tokens = [], [], []
         # text
         for pid, caption in self.txt_loader:
             caption = caption.to(device)
             with torch.no_grad():
-                text_feat = model.encode_text(caption)
+                if return_tokens:
+                    text_tok = model.encode_text_tokens(caption)
+                    eot_idx = caption.argmax(dim=-1)
+                    text_feat = text_tok[
+                        torch.arange(text_tok.shape[0], device=device), eot_idx
+                    ].float()
+                    q_tokens.append(text_tok.detach().cpu().half())
+                    q_eot.append(eot_idx.detach().cpu())
+                else:
+                    text_feat = model.encode_text(caption)
             qids.append(pid.view(-1)) # flatten 
             qfeats.append(text_feat)
         qids = torch.cat(qids, 0)
@@ -64,17 +74,37 @@ class Evaluator():
         for pid, img in self.img_loader:
             img = img.to(device)
             with torch.no_grad():
-                img_feat = model.encode_image(img)
+                if return_tokens:
+                    img_tok = model.encode_image_tokens(img)
+                    img_feat = img_tok[:, 0, :].float()
+                    g_tokens.append(img_tok.detach().cpu().half())
+                else:
+                    img_feat = model.encode_image(img)
             gids.append(pid.view(-1)) # flatten 
             gfeats.append(img_feat)
         gids = torch.cat(gids, 0)
         gfeats = torch.cat(gfeats, 0)
 
+        if return_tokens:
+            return (
+                qfeats,
+                gfeats,
+                qids,
+                gids,
+                torch.cat(q_tokens, 0),
+                torch.cat(q_eot, 0),
+                torch.cat(g_tokens, 0),
+            )
         return qfeats, gfeats, qids, gids
     
     def eval(self, model, i2t_metric=False):
-
-        qfeats, gfeats, qids, gids = self._compute_embedding(model)
+        need_tokens = getattr(model, "gallery_context_enabled", False)
+        if need_tokens:
+            qfeats, gfeats, qids, gids, q_tokens, q_eot, g_tokens = self._compute_embedding(
+                model, return_tokens=True
+            )
+        else:
+            qfeats, gfeats, qids, gids = self._compute_embedding(model)
 
         qfeats = F.normalize(qfeats, p=2, dim=1) # text features
         gfeats = F.normalize(gfeats, p=2, dim=1) # image features
@@ -98,8 +128,10 @@ class Evaluator():
             return cmc[0]
 
         top1 = add_metrics("t2i-base", similarity, qids, gids)
-        if getattr(model, "gallery_context_enabled", False):
-            gallery_scores = model.rerank_similarity(qfeats, gfeats, similarity)
+        if need_tokens:
+            gallery_scores = model.rerank_similarity(
+                q_tokens, q_eot, g_tokens, similarity
+            )
             top1 = add_metrics("t2i-gallery", gallery_scores, qids, gids)
 
         if i2t_metric:

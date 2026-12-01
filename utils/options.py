@@ -40,6 +40,9 @@ def get_args():
                         help="blend factor: 'train' (learnable, init 0.5) or fixed float in [0, 1]")
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--gallery_margin", type=float, default=0.2)
+    parser.add_argument("--gallery_mask_mode", type=str, default="structured",
+                        choices=["structured", "full"],
+                        help="attention mask for memory_encoder: 'structured' (strategy B) or 'full' (strategy A)")
 
     ######################## loss settings ########################
     parser.add_argument("--loss_names", default='sdm+id+mlm', help="which loss to use ['mlm', 'cmpm', 'id', 'itc', 'sdm']")
