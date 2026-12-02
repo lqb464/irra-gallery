@@ -284,7 +284,7 @@ class GalleryContext(nn.Module):
             cand_tok = gallery_tokens[cand_ids.to(gallery_tokens.device)]
             base = base_similarity[row, cand_ids]
 
-            ctx = self._contextual_scores(q_tok, cand_tok)
+            ctx = self._contextual_scores(q_tok, cand_tok).to(device)
             final_similarity[row, cand_ids] = self._blend(base, ctx)
 
         return final_similarity

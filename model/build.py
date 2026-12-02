@@ -183,16 +183,18 @@ class IRRA(nn.Module):
             ret.update({'mlm_acc': acc})
 
         if self.gallery_context_enabled:
+            gc_device = next(self.gallery_context.parameters()).device
+            img_ids = batch.get('image_ids')
             gallery_losses = self.gallery_context.training_losses(
-                text_tokens=text_feats,
-                text_eot_indices=caption_ids.argmax(dim=-1),
-                image_tokens=image_feats,
-                pids=batch['pids'],
-                image_ids=batch.get('image_ids'),
+                text_tokens=text_feats.to(gc_device),
+                text_eot_indices=caption_ids.argmax(dim=-1).to(gc_device),
+                image_tokens=image_feats.to(gc_device),
+                pids=batch['pids'].to(gc_device),
+                image_ids=img_ids.to(gc_device) if img_ids is not None else None,
             )
             ret.update({
-                'gallery_rank_loss': gallery_losses['rank'] * self.args.gallery_loss_weight,
-                'gallery_candidate_count': gallery_losses['candidate_count'],
+                'gallery_rank_loss': gallery_losses['rank'].to(i_feats.device) * self.args.gallery_loss_weight,
+                'gallery_candidate_count': gallery_losses['candidate_count'].to(i_feats.device),
             })
 
         return ret

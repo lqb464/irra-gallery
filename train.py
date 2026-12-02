@@ -64,6 +64,13 @@ if __name__ == '__main__':
     train_loader, val_img_loader, val_txt_loader, num_classes = build_dataloader(args)
     model = build_model(args, num_classes)
     model.to(device)
+    if (
+        getattr(model, "gallery_context_enabled", False)
+        and not args.distributed
+        and torch.cuda.device_count() >= 2
+    ):
+        model.gallery_context.to("cuda:1")
+        logger.info("Placed gallery_context on cuda:1 (2-GPU model parallel)")
 
     if args.distributed:
         model = torch.nn.parallel.DistributedDataParallel(
