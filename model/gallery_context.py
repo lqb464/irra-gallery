@@ -88,7 +88,7 @@ class GalleryContext(nn.Module):
         return self.rerank_alpha_logit.sigmoid()
 
     def _blend(self, base: Tensor, ctx: Tensor) -> Tensor:
-        alpha = self.rerank_alpha.to(dtype=base.dtype)
+        alpha = self.rerank_alpha.to(device=base.device, dtype=base.dtype)
         return alpha * base + (1.0 - alpha) * ctx
 
     @staticmethod
