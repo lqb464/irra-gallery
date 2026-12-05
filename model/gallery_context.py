@@ -18,7 +18,8 @@ After the CLIP backbone produces token/patch embeddings, this module:
   6. Trains with a pairwise softplus margin loss on the blended scores.
 """
 
-from typing import Dict, List
+import math
+from typing import Dict, List, Tuple
 
 import torch
 from torch import Tensor, nn
@@ -35,6 +36,9 @@ class GalleryContext(nn.Module):
         rerank_alpha: float | str = "train",
         margin: float = 0.2,
         mask_mode: str = "structured",
+        local_score_weight: float = 0.3,
+        local_patch_ratio: float = 0.25,
+        local_token_ratio: float = 0.5,
     ) -> None:
         super().__init__()
         if candidate_topk < 1 or memory_layers < 1:
@@ -43,11 +47,20 @@ class GalleryContext(nn.Module):
             raise ValueError("embed_dim must be divisible by 8")
         if mask_mode not in ("structured", "full"):
             raise ValueError(f"mask_mode must be 'structured' or 'full', got {mask_mode!r}")
+        if not (0.0 <= local_score_weight <= 1.0):
+            raise ValueError("local_score_weight must be in [0, 1]")
+        if not (0.0 < local_patch_ratio <= 1.0):
+            raise ValueError("local_patch_ratio must be in (0, 1]")
+        if not (0.0 < local_token_ratio <= 1.0):
+            raise ValueError("local_token_ratio must be in (0, 1]")
 
         self.candidate_topk = candidate_topk
         self.neighbor_k = neighbor_k
         self.margin = margin
         self.mask_mode = mask_mode
+        self.local_score_weight = float(local_score_weight)
+        self.local_patch_ratio = float(local_patch_ratio)
+        self.local_token_ratio = float(local_token_ratio)
         if isinstance(rerank_alpha, str) and rerank_alpha.strip().lower() == "train":
             # Logit initialized at 0.0 -> sigmoid(0.0) = 0.5, learned during training.
             self.rerank_alpha_logit = nn.Parameter(torch.tensor(0.0))
@@ -80,6 +93,11 @@ class GalleryContext(nn.Module):
         self.out_proj = nn.Linear(embed_dim, embed_dim)
         nn.init.eye_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+
+        # Dedicated projection for fine-grained token-patch local alignment
+        self.local_proj = nn.Linear(embed_dim, embed_dim)
+        nn.init.eye_(self.local_proj.weight)
+        nn.init.zeros_(self.local_proj.bias)
 
     @property
     def rerank_alpha(self) -> Tensor:
@@ -149,10 +167,25 @@ class GalleryContext(nn.Module):
 
         return mask
 
+    def _combine_ctx(self, ctx_global: Tensor, ctx_local: Tensor) -> Tensor:
+        w = self.local_score_weight
+        if w <= 0.0:
+            return ctx_global
+        return (1.0 - w) * ctx_global + w * ctx_local
+
+    def _pairwise_margin_loss(self, scores: Tensor, targets: Tensor) -> Tensor:
+        pos = scores[targets > 0.5]
+        neg = scores[targets <= 0.5]
+        if pos.numel() and neg.numel():
+            return F.softplus(
+                self.margin + neg.unsqueeze(0) - pos.unsqueeze(1)
+            ).mean()
+        return scores.sum() * 0.0
+
     def _contextual_scores(
         self, query_tokens: Tensor, cand_tokens: Tensor
-    ) -> Tensor:
-        """Return contextual cosine scores between refined q' (EOT) and each ci' (CLS).
+    ) -> Tuple[Tensor, Tensor]:
+        """Return (ctx_global, ctx_local) scores between query and each candidate.
 
         Args:
             query_tokens: [L_q, D] valid text tokens (trimmed up to EOT inclusive).
@@ -186,12 +219,30 @@ class GalleryContext(nn.Module):
         q_prime = self.out_proj(contextual[num_text - 1])         # [D] (EOT)
         c_prime = self.out_proj(contextual[cls_indices])          # [K, D] (CLS)
 
-        ctx_scores = (
+        ctx_global = (
             self._normalize(q_prime.unsqueeze(0)) @
             self._normalize(c_prime).t()
         ).squeeze(0).float()
 
-        return ctx_scores
+        # ITSELF-style local alignment: symmetric top-r salient token-patch MaxSim
+        q_words = contextual[1 : num_text - 1] if num_text > 2 else contextual[:num_text]
+        c_blocks = contextual[num_text:].reshape(num_cands, tokens_per_img, dim)
+        c_patches_out = c_blocks[:, 1:, :] if tokens_per_img > 1 else c_blocks
+
+        q_loc = self._normalize(self.local_proj(q_words))         # [L_w, D]
+        c_loc = self._normalize(self.local_proj(c_patches_out))   # [K, P, D]
+        sim = torch.einsum("ld,kpd->klp", q_loc, c_loc)           # [K, L_w, P]
+
+        t2i_per_tok = sim.max(dim=-1).values                      # [K, L_w]
+        k_t = max(1, min(q_loc.shape[0], int(math.ceil(q_loc.shape[0] * self.local_token_ratio))))
+        t2i_score = t2i_per_tok.topk(k_t, dim=-1).values.mean(dim=-1)
+
+        i2t_per_patch = sim.max(dim=-2).values                    # [K, P]
+        k_p = max(1, min(c_loc.shape[1], int(math.ceil(c_loc.shape[1] * self.local_patch_ratio))))
+        i2t_score = i2t_per_patch.topk(k_p, dim=-1).values.mean(dim=-1)
+
+        ctx_local = (0.5 * (t2i_score + i2t_score)).float()
+        return ctx_global, ctx_local
 
     def training_losses(
         self,
@@ -224,6 +275,7 @@ class GalleryContext(nn.Module):
         base_scores = text_norm @ gallery_norm.t()      # [num_text, gallery_count]
 
         ranking_losses: List[Tensor] = []
+        local_losses: List[Tensor] = []
         candidate_counts: List[Tensor] = []
 
         for row in range(text_tokens.shape[0]):
@@ -236,25 +288,19 @@ class GalleryContext(nn.Module):
             base = base_scores[row, cand_ids]
             targets = (gallery_pids[cand_ids] == pids[row]).float()
 
-            ctx = self._contextual_scores(q_tok, cand_tok)
+            ctx_global, ctx_local = self._contextual_scores(q_tok, cand_tok)
+            ctx = self._combine_ctx(ctx_global, ctx_local)
             adj = self._blend(base, ctx)
 
-            pos = adj[targets > 0.5]
-            neg = adj[targets <= 0.5]
-            if pos.numel() and neg.numel():
-                loss = F.softplus(
-                    self.margin + neg.unsqueeze(0) - pos.unsqueeze(1)
-                ).mean()
-            else:
-                loss = adj.sum() * 0.0
-
-            ranking_losses.append(loss)
+            ranking_losses.append(self._pairwise_margin_loss(adj, targets))
+            local_losses.append(self._pairwise_margin_loss(ctx_local, targets))
             candidate_counts.append(
                 torch.tensor(float(cand_ids.numel()), device=pids.device)
             )
 
         return {
             "rank": torch.stack(ranking_losses).mean(),
+            "local": torch.stack(local_losses).mean(),
             "candidate_count": torch.stack(candidate_counts).mean(),
         }
 
@@ -284,7 +330,8 @@ class GalleryContext(nn.Module):
             cand_tok = gallery_tokens[cand_ids.to(gallery_tokens.device)]
             base = base_similarity[row, cand_ids]
 
-            ctx = self._contextual_scores(q_tok, cand_tok).to(device)
+            ctx_global, ctx_local = self._contextual_scores(q_tok, cand_tok)
+            ctx = self._combine_ctx(ctx_global, ctx_local).to(device)
             final_similarity[row, cand_ids] = self._blend(base, ctx)
 
         return final_similarity

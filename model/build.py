@@ -29,6 +29,9 @@ class IRRA(nn.Module):
                 rerank_alpha=getattr(args, 'rerank_alpha', 0.5),
                 margin=args.gallery_margin,
                 mask_mode=getattr(args, 'gallery_mask_mode', 'structured'),
+                local_score_weight=getattr(args, 'gallery_local_score_weight', 0.3),
+                local_patch_ratio=getattr(args, 'gallery_local_patch_ratio', 0.25),
+                local_token_ratio=getattr(args, 'gallery_local_token_ratio', 0.5),
             )
 
         if 'id' in args.loss_names:
@@ -196,6 +199,11 @@ class IRRA(nn.Module):
                 'gallery_rank_loss': gallery_losses['rank'].to(i_feats.device) * self.args.gallery_loss_weight,
                 'gallery_candidate_count': gallery_losses['candidate_count'].to(i_feats.device),
             })
+            local_weight = getattr(self.args, 'gallery_local_loss_weight', 0.0)
+            if local_weight > 0:
+                ret.update({
+                    'gallery_local_loss': gallery_losses['local'].to(i_feats.device) * local_weight,
+                })
 
         return ret
 

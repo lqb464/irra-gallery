@@ -63,6 +63,7 @@ def do_train(start_epoch, args, model, train_loader, evaluator, optimizer,
         "id_loss": AverageMeter(),
         "mlm_loss": AverageMeter(),
         "gallery_rank_loss": AverageMeter(),
+        "gallery_local_loss": AverageMeter(),
         "gallery_confidence_loss": AverageMeter(),
         "gallery_candidate_count": AverageMeter(),
         "gallery_delta_mean": AverageMeter(),
@@ -97,7 +98,7 @@ def do_train(start_epoch, args, model, train_loader, evaluator, optimizer,
             meters['id_loss'].update(meter_scalar(ret.get('id_loss', 0)), batch_size)
             meters['mlm_loss'].update(meter_scalar(ret.get('mlm_loss', 0)), batch_size)
             for key in (
-                'gallery_rank_loss', 'gallery_confidence_loss',
+                'gallery_rank_loss', 'gallery_local_loss', 'gallery_confidence_loss',
                 'gallery_candidate_count', 'gallery_delta_mean',
                 'gallery_delta_std', 'gallery_delta_min', 'gallery_delta_max',
             ):
@@ -126,7 +127,7 @@ def do_train(start_epoch, args, model, train_loader, evaluator, optimizer,
                 )
                 losses_to_measure = [("base_loss", base_loss)] + [
                     (name, ret[name])
-                    for name in ("gallery_rank_loss", "gallery_confidence_loss")
+                    for name in ("gallery_rank_loss", "gallery_local_loss", "gallery_confidence_loss")
                     if name in ret
                 ]
                 for loss_name, loss in losses_to_measure:
