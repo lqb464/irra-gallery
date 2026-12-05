@@ -44,6 +44,7 @@ class Evaluator():
         self.img_loader = img_loader # gallery
         self.txt_loader = txt_loader # query
         self.logger = logging.getLogger("IRRA.eval")
+        self._cached_embeddings = None
 
     def _compute_embedding(self, model):
         model = model.eval()
@@ -72,14 +73,20 @@ class Evaluator():
 
         return qfeats, gfeats, qids, gids
     
-    def eval(self, model, i2t_metric=False):
+    def eval(self, model, i2t_metric=False, use_cache=False):
+        model = model.eval()
 
-        qfeats, gfeats, qids, gids = self._compute_embedding(model)
+        if use_cache and self._cached_embeddings is not None:
+            qfeats, gfeats, qids, gids, similarity = self._cached_embeddings
+        else:
+            qfeats, gfeats, qids, gids = self._compute_embedding(model)
 
-        qfeats = F.normalize(qfeats, p=2, dim=1) # text features
-        gfeats = F.normalize(gfeats, p=2, dim=1) # image features
+            qfeats = F.normalize(qfeats, p=2, dim=1) # text features
+            gfeats = F.normalize(gfeats, p=2, dim=1) # image features
 
-        similarity = qfeats @ gfeats.t()
+            similarity = qfeats @ gfeats.t()
+            if use_cache:
+                self._cached_embeddings = (qfeats, gfeats, qids, gids, similarity)
 
         table = PrettyTable(["task", "R1", "R5", "R10", "mAP", "mINP"])
 
@@ -99,8 +106,16 @@ class Evaluator():
 
         top1 = add_metrics("t2i-base", similarity, qids, gids)
         if getattr(model, "gallery_context_enabled", False):
-            gallery_scores = model.rerank_similarity(qfeats, gfeats, similarity)
-            top1 = add_metrics("t2i-gallery", gallery_scores, qids, gids)
+            alpha_val = float(model.gallery_context.rerank_alpha.detach().cpu())
+            if alpha_val > 0.0:
+                gallery_scores, ctx_scores = model.rerank_similarity(
+                    qfeats, gfeats, similarity, return_ctx=True
+                )
+                top1 = add_metrics("t2i-gallery", gallery_scores, qids, gids)
+                add_metrics("t2i-ctx", ctx_scores, qids, gids)
+            else:
+                gallery_scores = model.rerank_similarity(qfeats, gfeats, similarity)
+                top1 = add_metrics("t2i-gallery", gallery_scores, qids, gids)
 
         if i2t_metric:
             add_metrics("i2t-base", similarity.t(), gids, qids)

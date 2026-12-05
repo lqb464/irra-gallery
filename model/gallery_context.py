@@ -1,18 +1,23 @@
-"""Trainable gallery-context branch for IRRA.
+"""Trainable listwise Transformer Encoder reranker for IRRA.
 
-After the CLIP backbone produces CLS/EOS embeddings, this module:
-  1. Selects top-K candidate images for each text query (optionally expands
-     with image-nearest-neighbours).
-  2. Runs a lightweight Transformer (memory_encoder) on the concatenated
-     sequence [query, cand_1, ..., cand_K] so tokens can attend to each other.
-  3. Computes contextual cosine scores between the refined query vector q' and
-     each refined candidate vector ci'.
-  4. Blends base and contextual scores with a learned alpha in (0, 1):
-         adj_score = alpha * base_score + (1 - alpha) * ctx_score
-  5. Trains with a pairwise softplus margin loss on the blended scores.
+Given a query embedding (Text EOS) and its top-K candidate image embeddings
+(Image CLS) ordered by descending base cosine similarity, this module:
+  1. L2-normalizes all embeddings (with optional Gaussian feature noise during
+     training to prevent memorizing cached features).
+  2. Adds learnable Modality Type Embeddings (0 = Text, 1 = Image) and
+     optional Rank Embeddings (0 = Text, 1..K = candidate rank, with whole-
+     sequence stochastic dropout during training to avoid Rank=1 shortcut).
+  3. Applies LayerNorm + Dropout and runs a lightweight Pre-LN Transformer
+     Encoder over the sequence [query, cand_1, ..., cand_K].
+  4. Projects and L2-normalizes refined embeddings (q', c_1', ..., c_K') to
+     compute contextual cosine scores.
+  5. Trains with temperature-scaled listwise Cross-Entropy loss and blends
+     base and contextual scores at inference while keeping top-K candidates
+     strictly above ranks K+1..N.
 """
 
-import math
+from __future__ import annotations
+
 from typing import Dict, List
 
 import torch
@@ -24,21 +29,38 @@ class GalleryContext(nn.Module):
     def __init__(
         self,
         embed_dim: int,
-        candidate_topk: int = 8,
-        neighbor_k: int = 4,
+        candidate_topk: int = 10,
+        neighbor_k: int = 0,
         memory_layers: int = 1,
         rerank_alpha: float | str = "train",
-        margin: float = 0.2,
+        rerank_temperature: float = 0.07,
+        dropout: float = 0.2,
+        use_rank_embed: bool = True,
+        rank_embed_dropout: float = 0.5,
+        feat_noise: float = 0.01,
+        label_smoothing: float = 0.0,
     ) -> None:
         super().__init__()
         if candidate_topk < 1 or memory_layers < 1:
             raise ValueError("candidate_topk and memory_layers must be positive")
         if embed_dim % 8:
             raise ValueError("embed_dim must be divisible by 8")
+        if rerank_temperature <= 0:
+            raise ValueError("rerank_temperature must be positive")
+        if not (0.0 <= rank_embed_dropout <= 1.0):
+            raise ValueError("rank_embed_dropout must be in [0, 1]")
+        if not (0.0 <= label_smoothing < 1.0):
+            raise ValueError("label_smoothing must be in [0, 1)")
+        if feat_noise < 0.0:
+            raise ValueError("feat_noise must be non-negative")
 
         self.candidate_topk = candidate_topk
         self.neighbor_k = neighbor_k
-        self.margin = margin
+        self.rerank_temperature = rerank_temperature
+        self.rank_embed_dropout = rank_embed_dropout
+        self.feat_noise = feat_noise
+        self.label_smoothing = label_smoothing
+
         if isinstance(rerank_alpha, str) and rerank_alpha.strip().lower() == "train":
             # Logit initialized at 0.0 -> sigmoid(0.0) = 0.5, learned during training.
             self.rerank_alpha_logit = nn.Parameter(torch.tensor(0.0))
@@ -52,18 +74,36 @@ class GalleryContext(nn.Module):
                 "_fixed_rerank_alpha", torch.tensor(alpha_val, dtype=torch.float32)
             )
 
+        self.type_embed = nn.Embedding(2, embed_dim)
+        nn.init.normal_(self.type_embed.weight, std=0.005)
+
+        if use_rank_embed:
+            max_rank_tokens = 1 + candidate_topk * (1 + max(0, neighbor_k))
+            self.rank_embed = nn.Embedding(max_rank_tokens, embed_dim)
+            nn.init.normal_(self.rank_embed.weight, std=0.005)
+        else:
+            self.rank_embed = None
+
+        self.input_norm = nn.LayerNorm(embed_dim)
+        self.input_dropout = nn.Dropout(dropout)
+
         layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
             nhead=8,
             dim_feedforward=embed_dim * 2,
-            dropout=0.1,
+            dropout=dropout,
             activation="gelu",
             batch_first=True,
-            norm_first=False,
+            norm_first=True,
         )
-        self.memory_encoder = nn.TransformerEncoder(layer, num_layers=memory_layers)
+        self.memory_encoder = nn.TransformerEncoder(
+            layer,
+            num_layers=memory_layers,
+            norm=nn.LayerNorm(embed_dim),
+            enable_nested_tensor=False,
+        )
 
-        # Small projection to give the encoder dedicated output space
+        # Dedicated projection space initialized near identity
         self.out_proj = nn.Linear(embed_dim, embed_dim)
         nn.init.eye_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
@@ -75,7 +115,7 @@ class GalleryContext(nn.Module):
         return self.rerank_alpha_logit.sigmoid()
 
     def _blend(self, base: Tensor, ctx: Tensor) -> Tensor:
-        alpha = self.rerank_alpha.to(dtype=base.dtype)
+        alpha = self.rerank_alpha.to(device=base.device, dtype=base.dtype)
         return alpha * base + (1.0 - alpha) * ctx
 
     @staticmethod
@@ -90,7 +130,7 @@ class GalleryContext(nn.Module):
     ) -> Tensor:
         """Return indices of top-K seeds optionally expanded with image neighbours."""
         seed_count = min(self.candidate_topk, gallery_count)
-        seeds = query_scores.detach().topk(seed_count).indices
+        seeds = query_scores.detach().topk(seed_count, largest=True, sorted=True).indices
 
         if self.neighbor_k > 0:
             neighbor_count = min(self.neighbor_k + 1, gallery_count)
@@ -98,40 +138,122 @@ class GalleryContext(nn.Module):
             neighbors = neighbor_sim.detach().topk(
                 neighbor_count, dim=-1
             ).indices.reshape(-1)
-            return torch.unique(torch.cat([seeds, neighbors], dim=0))
+            cand_ids = torch.unique(torch.cat([seeds, neighbors], dim=0))
+            order = query_scores[cand_ids].detach().argsort(descending=True)
+            return cand_ids[order]
 
         return seeds
 
-    def _contextual_scores(
-        self, query: Tensor, candidates: Tensor
+    def _contextual_scores_batch(
+        self, queries: Tensor, candidates: Tensor
     ) -> Tensor:
-        """Return contextual cosine scores between refined q' and each ci'."""
+        """Return contextual cosine scores [B, K] for queries [B, D] and candidates [B, K, D]."""
+        target_device = self.out_proj.weight.device
         dtype = self.out_proj.weight.dtype
-        query = query.reshape(1, -1).to(dtype=dtype)
-        candidates = candidates.to(dtype=dtype)
-        count = candidates.shape[0]
 
-        # [1, 1+count, D] → memory_encoder → [1+count, D]
-        sequence = torch.cat([query.unsqueeze(1), candidates.unsqueeze(0)], dim=1)
-        contextual = self.memory_encoder(sequence).squeeze(0)   # [1+count, D]
+        q_norm = self._normalize(queries).to(device=target_device, dtype=dtype)
+        c_norm = self._normalize(candidates).to(device=target_device, dtype=dtype)
 
-        q_prime = self.out_proj(contextual[0])                  # [D]
-        c_prime = self.out_proj(contextual[1:])                  # [count, D]
+        if self.training and self.feat_noise > 0.0:
+            q_norm = self._normalize(
+                q_norm + torch.randn_like(q_norm) * self.feat_noise
+            ).to(dtype=dtype)
+            c_norm = self._normalize(
+                c_norm + torch.randn_like(c_norm) * self.feat_noise
+            ).to(dtype=dtype)
 
-        # Contextual cosine similarity
-        ctx_scores = (
-            self._normalize(q_prime.unsqueeze(0)) @
-            self._normalize(c_prime).t()
-        ).squeeze(0).float()                                     # [count]
+        seq = torch.cat([q_norm.unsqueeze(1), c_norm], dim=1)  # [B, 1+K, D]
+        batch_size, seq_len, _ = seq.shape
 
+        type_ids = torch.ones(seq_len, dtype=torch.long, device=target_device)
+        type_ids[0] = 0
+        seq = seq + self.type_embed(type_ids).to(dtype=dtype).unsqueeze(0)
+
+        if self.rank_embed is not None:
+            rank_ids = torch.arange(seq_len, device=target_device).clamp(
+                max=self.rank_embed.num_embeddings - 1
+            )
+            rank_emb = self.rank_embed(rank_ids).to(dtype=dtype).unsqueeze(0)
+            if self.training and self.rank_embed_dropout > 0.0:
+                keep_mask = (
+                    torch.rand((batch_size, 1, 1), device=target_device)
+                    >= self.rank_embed_dropout
+                ).to(dtype=dtype)
+                rank_emb = rank_emb * keep_mask
+            seq = seq + rank_emb
+
+        seq = self.input_dropout(self.input_norm(seq))
+        contextual = self.memory_encoder(seq)
+
+        q_prime = self._normalize(self.out_proj(contextual[:, 0]))
+        c_prime = self._normalize(self.out_proj(contextual[:, 1:]))
+        ctx_scores = (q_prime.unsqueeze(1) * c_prime).sum(dim=-1).float()
         return ctx_scores
+
+    def _listwise_ce_loss(
+        self, scores: Tensor, pos_mask: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """Compute temperature-scaled listwise cross-entropy loss and active top-1 accuracy."""
+        logits = scores.float() / self.rerank_temperature
+        pos_mask_f = pos_mask.float().to(device=logits.device)
+        pos_count = pos_mask_f.sum(dim=-1)
+        active = (pos_count > 0) & (pos_count < scores.shape[1])
+
+        if not active.any():
+            zero = scores.sum() * 0.0
+            return zero, scores.new_tensor(0.0, dtype=torch.float32)
+
+        active_logits = logits[active]
+        active_pos = pos_mask_f[active]
+        target_dist = active_pos / active_pos.sum(dim=-1, keepdim=True)
+
+        if self.label_smoothing > 0.0:
+            num_cands = active_logits.shape[1]
+            target_dist = (
+                (1.0 - self.label_smoothing) * target_dist
+                + self.label_smoothing / num_cands
+            )
+
+        loss = -(target_dist * F.log_softmax(active_logits, dim=-1)).sum(dim=-1).mean()
+        top1_idx = active_logits.argmax(dim=-1, keepdim=True)
+        ctx_top1 = (active_pos.gather(1, top1_idx).squeeze(-1) > 0.5).float().mean()
+        return loss, ctx_top1
+
+    def _compute_loss_from_scores(
+        self, base_scores: Tensor, ctx_scores: Tensor, pos_mask: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        base_aligned = base_scores.to(device=ctx_scores.device, dtype=ctx_scores.dtype)
+        ctx_loss, ctx_acc = self._listwise_ce_loss(ctx_scores, pos_mask)
+        if self.rerank_alpha_logit is not None:
+            adj_scores = self._blend(base_aligned, ctx_scores)
+            adj_loss, _ = self._listwise_ce_loss(adj_scores, pos_mask)
+            return 0.5 * ctx_loss + 0.5 * adj_loss, ctx_acc
+        return ctx_loss, ctx_acc
+
+    def training_losses_from_candidates(
+        self,
+        query_features: Tensor,
+        candidate_features: Tensor,
+        base_scores: Tensor,
+        pos_mask: Tensor,
+    ) -> Dict[str, Tensor]:
+        """Train directly on pre-extracted or batched top-K candidates."""
+        ctx_scores = self._contextual_scores_batch(query_features, candidate_features)
+        loss, ctx_acc = self._compute_loss_from_scores(base_scores, ctx_scores, pos_mask)
+        return {
+            "rank": loss,
+            "candidate_count": torch.tensor(
+                float(candidate_features.shape[1]), device=query_features.device
+            ),
+            "ctx_acc": ctx_acc.to(device=query_features.device),
+        }
 
     def training_losses(
         self,
         text_features: Tensor,
         image_features: Tensor,
         pids: Tensor,
-        image_ids: Tensor,
+        image_ids: Tensor | None,
     ) -> Dict[str, Tensor]:
         """Train on a mini-batch; use PIDs only as loss targets."""
         if image_ids is None:
@@ -149,40 +271,59 @@ class GalleryContext(nn.Module):
 
         text_norm = self._normalize(text_features)
         gallery_norm = self._normalize(gallery_features)
-        base_scores = text_norm @ gallery_norm.t()      # [num_text, gallery_count]
+        base_scores = text_norm @ gallery_norm.t()  # [num_text, gallery_count]
+
+        if self.neighbor_k == 0:
+            k = min(self.candidate_topk, gallery_count)
+            cand_ids = base_scores.detach().topk(k, dim=1, largest=True, sorted=True).indices
+            base_topk = base_scores.gather(1, cand_ids)
+            cand_feats = gallery_features[cand_ids]
+            pos_mask = (gallery_pids[cand_ids] == pids.unsqueeze(1)).float()
+            return self.training_losses_from_candidates(
+                text_features, cand_feats, base_topk, pos_mask
+            )
 
         ranking_losses: List[Tensor] = []
+        active_accs: List[Tensor] = []
         candidate_counts: List[Tensor] = []
 
         for row in range(text_features.shape[0]):
             cand_ids = self._get_candidate_ids(
                 base_scores[row], gallery_norm, gallery_count
             )
-            cand_feats = gallery_features[cand_ids]
-            base = base_scores[row, cand_ids]
-            targets = (gallery_pids[cand_ids] == pids[row]).float()
+            cand_feats = gallery_features[cand_ids].unsqueeze(0)
+            base = base_scores[row, cand_ids].unsqueeze(0)
+            pos_mask = (gallery_pids[cand_ids] == pids[row]).float().unsqueeze(0)
 
-            ctx = self._contextual_scores(text_features[row], cand_feats)
-            adj = self._blend(base, ctx)
-
-            pos = adj[targets > 0.5]
-            neg = adj[targets <= 0.5]
-            if pos.numel() and neg.numel():
-                loss = F.softplus(
-                    self.margin + neg.unsqueeze(0) - pos.unsqueeze(1)
-                ).mean()
-            else:
-                loss = adj.sum() * 0.0
-
-            ranking_losses.append(loss)
+            ctx = self._contextual_scores_batch(text_features[row : row + 1], cand_feats)
+            loss, acc = self._compute_loss_from_scores(base, ctx, pos_mask)
+            ranking_losses.append(loss.to(device=pids.device))
+            pos_sum = pos_mask.sum()
+            if 0 < pos_sum < cand_ids.numel():
+                active_accs.append(acc.to(device=pids.device))
             candidate_counts.append(
                 torch.tensor(float(cand_ids.numel()), device=pids.device)
             )
 
+        mean_acc = (
+            torch.stack(active_accs).mean()
+            if active_accs
+            else torch.tensor(0.0, device=pids.device)
+        )
         return {
             "rank": torch.stack(ranking_losses).mean(),
             "candidate_count": torch.stack(candidate_counts).mean(),
+            "ctx_acc": mean_acc,
         }
+
+    @staticmethod
+    def _place_reranked_scores(
+        reranked: Tensor, outside_max: Tensor | None
+    ) -> Tensor:
+        """Shift top-K scores so they stay strictly above non-reranked ranks K+1..N."""
+        if outside_max is None:
+            return reranked
+        return reranked - reranked.min(dim=-1, keepdim=True).values + outside_max + 1e-4
 
     @torch.no_grad()
     def rerank_scores(
@@ -190,23 +331,83 @@ class GalleryContext(nn.Module):
         text_features: Tensor,
         gallery_features: Tensor,
         base_similarity: Tensor,
-    ) -> Tensor:
-        """Return blended similarity matrix for the full gallery."""
-        final_similarity = base_similarity.clone()
+        return_ctx: bool = False,
+        chunk_size: int = 256,
+    ) -> Tensor | tuple[Tensor, Tensor]:
+        """Return blended similarity matrix (and optional pure contextual matrix) for the full gallery."""
+        final_similarity = base_similarity.float().clone()
+        ctx_similarity = base_similarity.float().clone() if return_ctx else None
+
         gallery_count = gallery_features.shape[0]
-        if gallery_count == 0:
-            return final_similarity
+        if gallery_count == 0 or text_features.shape[0] == 0:
+            return (final_similarity, ctx_similarity) if return_ctx else final_similarity
+
+        if self.neighbor_k == 0:
+            k = min(self.candidate_topk, gallery_count)
+            if k < gallery_count:
+                topk_vals, topk_idx = base_similarity.topk(
+                    k + 1, dim=1, largest=True, sorted=True
+                )
+                cand_ids = topk_idx[:, :k]
+                base_topk = topk_vals[:, :k].float()
+                outside_max = topk_vals[:, k : k + 1].float()
+            else:
+                base_topk, cand_ids = base_similarity.topk(
+                    k, dim=1, largest=True, sorted=True
+                )
+                base_topk = base_topk.float()
+                outside_max = None
+
+            num_queries = text_features.shape[0]
+            for start in range(0, num_queries, chunk_size):
+                end = min(start + chunk_size, num_queries)
+                q_chunk = text_features[start:end]
+                ids_chunk = cand_ids[start:end]
+                c_chunk = gallery_features[ids_chunk]
+
+                ctx_chunk = self._contextual_scores_batch(q_chunk, c_chunk).to(
+                    device=final_similarity.device, dtype=final_similarity.dtype
+                )
+                out_chunk = outside_max[start:end] if outside_max is not None else None
+                adj_chunk = self._blend(base_topk[start:end], ctx_chunk)
+                final_similarity[start:end].scatter_(
+                    1, ids_chunk, self._place_reranked_scores(adj_chunk, out_chunk)
+                )
+                if ctx_similarity is not None:
+                    ctx_similarity[start:end].scatter_(
+                        1, ids_chunk, self._place_reranked_scores(ctx_chunk, out_chunk)
+                    )
+
+            return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 
         gallery_norm = self._normalize(gallery_features)
-
         for row in range(text_features.shape[0]):
             cand_ids = self._get_candidate_ids(
                 base_similarity[row], gallery_norm, gallery_count
             )
-            cand_feats = gallery_features[cand_ids]
-            base = base_similarity[row, cand_ids]
+            cand_feats = gallery_features[cand_ids].unsqueeze(0)
+            base = base_similarity[row, cand_ids].float().unsqueeze(0)
 
-            ctx = self._contextual_scores(text_features[row], cand_feats)
-            final_similarity[row, cand_ids] = self._blend(base, ctx)
+            ctx = self._contextual_scores_batch(
+                text_features[row : row + 1], cand_feats
+            ).to(device=final_similarity.device, dtype=final_similarity.dtype)
 
-        return final_similarity
+            if cand_ids.numel() < gallery_count:
+                outside_mask = torch.ones(
+                    gallery_count, dtype=torch.bool, device=base_similarity.device
+                )
+                outside_mask[cand_ids] = False
+                outside_max = base_similarity[row, outside_mask].max().float().reshape(1, 1)
+            else:
+                outside_max = None
+
+            adj = self._blend(base, ctx)
+            final_similarity[row, cand_ids] = self._place_reranked_scores(
+                adj, outside_max
+            ).squeeze(0)
+            if ctx_similarity is not None:
+                ctx_similarity[row, cand_ids] = self._place_reranked_scores(
+                    ctx, outside_max
+                ).squeeze(0)
+
+        return (final_similarity, ctx_similarity) if return_ctx else final_similarity

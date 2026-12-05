@@ -50,7 +50,7 @@ if __name__ == '__main__':
         def filter(self, record):
             message = record.getMessage()
             if record.name == "IRRA.train":
-                return message.startswith("Epoch ")
+                return message.startswith("Epoch ") or message.startswith("Pre-extracted ")
             if record.name == "IRRA.eval":
                 return "task" in message and "R1" in message and "mAP" in message
             return False

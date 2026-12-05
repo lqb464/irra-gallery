@@ -26,8 +26,13 @@ class IRRA(nn.Module):
                 candidate_topk=args.candidate_topk,
                 neighbor_k=getattr(args, 'neighbor_k', 0),
                 memory_layers=args.memory_layers,
-                rerank_alpha=getattr(args, 'rerank_alpha', 0.5),
-                margin=args.gallery_margin,
+                rerank_alpha=getattr(args, 'rerank_alpha', 'train'),
+                rerank_temperature=getattr(args, 'rerank_temperature', 0.07),
+                dropout=getattr(args, 'rerank_dropout', 0.2),
+                use_rank_embed=not getattr(args, 'disable_rank_embed', False),
+                rank_embed_dropout=getattr(args, 'rank_embed_dropout', 0.5),
+                feat_noise=getattr(args, 'rerank_feat_noise', 0.01),
+                label_smoothing=getattr(args, 'rerank_label_smoothing', 0.0),
             )
 
         if 'id' in args.loss_names:
@@ -98,19 +103,33 @@ class IRRA(nn.Module):
         x = self.base_model.encode_text(text)
         return x[torch.arange(x.shape[0]), text.argmax(dim=-1)].float()
 
-    def rerank_similarity(self, text_features, image_features, base_similarity=None):
+    def rerank_similarity(self, text_features, image_features, base_similarity=None, return_ctx=False):
         if not self.gallery_context_enabled:
-            return base_similarity
+            return (base_similarity, base_similarity) if return_ctx else base_similarity
         if base_similarity is None:
             base_similarity = (
                 nn.functional.normalize(text_features.float(), dim=-1)
                 @ nn.functional.normalize(image_features.float(), dim=-1).t()
             )
         return self.gallery_context.rerank_scores(
-            text_features, image_features, base_similarity
+            text_features, image_features, base_similarity, return_ctx=return_ctx
         )
 
     def forward(self, batch):
+        if 'rerank_q' in batch:
+            gallery_losses = self.gallery_context.training_losses_from_candidates(
+                query_features=batch['rerank_q'],
+                candidate_features=batch['rerank_c'],
+                base_scores=batch['rerank_base'],
+                pos_mask=batch['rerank_pos'],
+            )
+            return {
+                'temperature': 1 / self.logit_scale,
+                'gallery_rank_loss': gallery_losses['rank'] * self.args.gallery_loss_weight,
+                'gallery_candidate_count': gallery_losses['candidate_count'],
+                'gallery_ctx_acc': gallery_losses['ctx_acc'],
+            }
+
         ret = dict()
 
         images = batch['images']
@@ -174,6 +193,7 @@ class IRRA(nn.Module):
             ret.update({
                 'gallery_rank_loss': gallery_losses['rank'] * self.args.gallery_loss_weight,
                 'gallery_candidate_count': gallery_losses['candidate_count'],
+                'gallery_ctx_acc': gallery_losses['ctx_acc'],
             })
 
         return ret
