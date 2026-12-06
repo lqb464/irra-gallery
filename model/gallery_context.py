@@ -343,40 +343,46 @@ class GalleryContext(nn.Module):
             return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 
         if self.neighbor_k == 0:
+            target_device = self.out_proj.weight.device
             k = min(self.candidate_topk, gallery_count)
-            if k < gallery_count:
-                topk_vals, topk_idx = base_similarity.topk(
-                    k + 1, dim=1, largest=True, sorted=True
-                )
-                cand_ids = topk_idx[:, :k]
-                base_topk = topk_vals[:, :k].float()
-                outside_max = topk_vals[:, k : k + 1].float()
-            else:
-                base_topk, cand_ids = base_similarity.topk(
-                    k, dim=1, largest=True, sorted=True
-                )
-                base_topk = base_topk.float()
-                outside_max = None
-
             num_queries = text_features.shape[0]
             for start in range(0, num_queries, chunk_size):
                 end = min(start + chunk_size, num_queries)
+                sim_chunk = base_similarity[start:end].to(
+                    device=target_device, non_blocking=True
+                )
+                if k < gallery_count:
+                    topk_vals, topk_idx = sim_chunk.topk(
+                        k + 1, dim=1, largest=True, sorted=True
+                    )
+                    ids_chunk = topk_idx[:, :k]
+                    base_topk = topk_vals[:, :k].float()
+                    out_chunk = topk_vals[:, k : k + 1].float()
+                else:
+                    base_topk, ids_chunk = sim_chunk.topk(
+                        k, dim=1, largest=True, sorted=True
+                    )
+                    base_topk = base_topk.float()
+                    out_chunk = None
+
                 q_chunk = text_features[start:end]
-                ids_chunk = cand_ids[start:end]
-                c_chunk = gallery_features[ids_chunk]
+                c_chunk = gallery_features[ids_chunk.to(device=gallery_features.device)]
 
                 ctx_chunk = self._contextual_scores_batch(q_chunk, c_chunk).to(
+                    device=target_device, dtype=torch.float32
+                )
+                adj_chunk = self._blend(base_topk, ctx_chunk)
+
+                ids_out = ids_chunk.to(device=final_similarity.device)
+                placed_adj = self._place_reranked_scores(adj_chunk, out_chunk).to(
                     device=final_similarity.device, dtype=final_similarity.dtype
                 )
-                out_chunk = outside_max[start:end] if outside_max is not None else None
-                adj_chunk = self._blend(base_topk[start:end], ctx_chunk)
-                final_similarity[start:end].scatter_(
-                    1, ids_chunk, self._place_reranked_scores(adj_chunk, out_chunk)
-                )
+                final_similarity[start:end].scatter_(1, ids_out, placed_adj)
                 if ctx_similarity is not None:
-                    ctx_similarity[start:end].scatter_(
-                        1, ids_chunk, self._place_reranked_scores(ctx_chunk, out_chunk)
+                    placed_ctx = self._place_reranked_scores(ctx_chunk, out_chunk).to(
+                        device=ctx_similarity.device, dtype=ctx_similarity.dtype
                     )
+                    ctx_similarity[start:end].scatter_(1, ids_out, placed_ctx)
 
             return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 
