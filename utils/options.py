@@ -40,6 +40,22 @@ def get_args():
                         help="blend factor: 'train' (learnable, init 0.5) or fixed float in [0, 1]")
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--gallery_margin", type=float, default=0.2)
+    parser.add_argument("--rerank_temperature", type=float, default=0.07,
+                        help="temperature for listwise cross-entropy reranking loss")
+    parser.add_argument("--rerank_dropout", type=float, default=0.2,
+                        help="dropout rate in the reranker transformer encoder")
+    parser.add_argument("--disable_rank_embed", action="store_true",
+                        help="disable learnable rank embeddings")
+    parser.add_argument("--rank_embed_dropout", type=float, default=0.5,
+                        help="probability of dropping rank embeddings per query during training to avoid Rank=1 shortcut learning")
+    parser.add_argument("--rerank_feat_noise", type=float, default=0.01,
+                        help="Gaussian noise std added to L2-normalized features during training to prevent memorizing cached embeddings")
+    parser.add_argument("--rerank_label_smoothing", type=float, default=0.0,
+                        help="label smoothing for listwise cross-entropy loss")
+    parser.add_argument("--online_rerank_train", action="store_true",
+                        help="force online mini-batch training instead of pre-extracted full-gallery Top-K when --freeze_irra is set")
+    parser.add_argument("--rerank_micro_batch_size", type=int, default=4,
+                        help="micro-batch size for gradient accumulation in frozen token-patch reranker training")
     parser.add_argument("--gallery_mask_mode", type=str, default="structured",
                         choices=["structured", "full"],
                         help="attention mask for memory_encoder: 'structured' (strategy B) or 'full' (strategy A)")

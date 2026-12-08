@@ -26,8 +26,13 @@ class IRRA(nn.Module):
                 candidate_topk=args.candidate_topk,
                 neighbor_k=getattr(args, 'neighbor_k', 0),
                 memory_layers=args.memory_layers,
-                rerank_alpha=getattr(args, 'rerank_alpha', 0.5),
-                margin=args.gallery_margin,
+                rerank_alpha=getattr(args, 'rerank_alpha', 'train'),
+                rerank_temperature=getattr(args, 'rerank_temperature', 0.07),
+                dropout=getattr(args, 'rerank_dropout', 0.2),
+                use_rank_embed=not getattr(args, 'disable_rank_embed', False),
+                rank_embed_dropout=getattr(args, 'rank_embed_dropout', 0.5),
+                feat_noise=getattr(args, 'rerank_feat_noise', 0.01),
+                label_smoothing=getattr(args, 'rerank_label_smoothing', 0.0),
                 mask_mode=getattr(args, 'gallery_mask_mode', 'structured'),
                 local_score_weight=getattr(args, 'gallery_local_score_weight', 0.3),
                 local_patch_ratio=getattr(args, 'gallery_local_patch_ratio', 0.25),
@@ -114,9 +119,10 @@ class IRRA(nn.Module):
         text_eot_indices,
         gallery_tokens,
         base_similarity=None,
+        return_ctx=False,
     ):
         if not self.gallery_context_enabled:
-            return base_similarity
+            return (base_similarity, base_similarity) if return_ctx else base_similarity
         if base_similarity is None:
             t_feats = text_tokens[
                 torch.arange(text_tokens.shape[0], device=text_tokens.device),
@@ -128,10 +134,33 @@ class IRRA(nn.Module):
                 @ nn.functional.normalize(i_feats, dim=-1).t()
             )
         return self.gallery_context.rerank_scores(
-            text_tokens, text_eot_indices, gallery_tokens, base_similarity
+            text_tokens,
+            text_eot_indices,
+            gallery_tokens,
+            base_similarity,
+            return_ctx=return_ctx,
         )
 
     def forward(self, batch):
+        if 'rerank_q_tokens' in batch:
+            gallery_losses = self.gallery_context.training_losses_from_candidates(
+                query_tokens=batch['rerank_q_tokens'],
+                query_eot_indices=batch['rerank_q_eot'],
+                candidate_tokens=batch['rerank_c_tokens'],
+                base_scores=batch['rerank_base'],
+                pos_mask=batch['rerank_pos'],
+            )
+            ret = {
+                'temperature': 1 / self.logit_scale,
+                'gallery_rank_loss': gallery_losses['rank'] * self.args.gallery_loss_weight,
+                'gallery_candidate_count': gallery_losses['candidate_count'],
+                'gallery_ctx_acc': gallery_losses['ctx_acc'],
+            }
+            local_weight = getattr(self.args, 'gallery_local_loss_weight', 0.0)
+            if local_weight > 0:
+                ret['gallery_local_loss'] = gallery_losses['local'] * local_weight
+            return ret
+
         ret = dict()
 
         images = batch['images']
@@ -198,6 +227,7 @@ class IRRA(nn.Module):
             ret.update({
                 'gallery_rank_loss': gallery_losses['rank'].to(i_feats.device) * self.args.gallery_loss_weight,
                 'gallery_candidate_count': gallery_losses['candidate_count'].to(i_feats.device),
+                'gallery_ctx_acc': gallery_losses['ctx_acc'].to(i_feats.device),
             })
             local_weight = getattr(self.args, 'gallery_local_loss_weight', 0.0)
             if local_weight > 0:
