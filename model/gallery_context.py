@@ -462,3 +462,99 @@ class GalleryContext(nn.Module):
                 ).squeeze(0)
 
         return (final_similarity, ctx_similarity) if return_ctx else final_similarity
+
+    @torch.no_grad()
+    def precompute_topk_ctx(
+        self,
+        text_features: Tensor,
+        gallery_features: Tensor,
+        base_similarity: Tensor,
+        chunk_size: int = 256,
+        eval_topk: int | None = None,
+    ) -> Dict[str, Tensor | None]:
+        """Compute top-K indices, base scores, contextual scores, and boundary max once for fast alpha sweeps."""
+        if self.neighbor_k != 0:
+            raise NotImplementedError("precompute_topk_ctx only supports neighbor_k == 0")
+
+        gallery_count = gallery_features.shape[0]
+        num_queries = text_features.shape[0]
+        target_device = self.out_proj.weight.device
+        topk_cfg = self.candidate_topk if eval_topk is None else int(eval_topk)
+        k = gallery_count if topk_cfg <= 0 else min(topk_cfg, gallery_count)
+
+        if self.use_transformer:
+            max_attn_elems = 16_000_000
+            eff_chunk = max(1, min(chunk_size, max_attn_elems // ((k + 1) * (k + 1))))
+        else:
+            eff_chunk = chunk_size
+
+        ids_chunks: List[Tensor] = []
+        base_chunks: List[Tensor] = []
+        ctx_chunks: List[Tensor] = []
+        out_chunks: List[Tensor] = []
+
+        for start in range(0, num_queries, eff_chunk):
+            end = min(start + eff_chunk, num_queries)
+            sim_chunk = base_similarity[start:end].to(
+                device=target_device, non_blocking=True
+            )
+            if k < gallery_count:
+                topk_vals, topk_idx = sim_chunk.topk(
+                    k + 1, dim=1, largest=True, sorted=True
+                )
+                ids_chunk = topk_idx[:, :k]
+                base_topk = topk_vals[:, :k].float()
+                out_chunk = topk_vals[:, k : k + 1].float()
+                out_chunks.append(out_chunk.cpu())
+            else:
+                base_topk, ids_chunk = sim_chunk.topk(
+                    k, dim=1, largest=True, sorted=True
+                )
+                base_topk = base_topk.float()
+
+            q_chunk = text_features[start:end]
+            c_chunk = gallery_features[ids_chunk.to(device=gallery_features.device)]
+            ctx_chunk = self._contextual_scores_batch(q_chunk, c_chunk).to(
+                device=target_device, dtype=torch.float32
+            )
+
+            ids_chunks.append(ids_chunk.cpu())
+            base_chunks.append(base_topk.cpu())
+            ctx_chunks.append(ctx_chunk.cpu())
+
+        return {
+            "ids": torch.cat(ids_chunks, dim=0) if ids_chunks else torch.empty((0, k), dtype=torch.long),
+            "base_topk": torch.cat(base_chunks, dim=0) if base_chunks else torch.empty((0, k), dtype=torch.float32),
+            "ctx_topk": torch.cat(ctx_chunks, dim=0) if ctx_chunks else torch.empty((0, k), dtype=torch.float32),
+            "outside_max": torch.cat(out_chunks, dim=0) if out_chunks else None,
+        }
+
+    @torch.no_grad()
+    def apply_alpha_to_precomputed(
+        self,
+        base_similarity: Tensor,
+        precomputed: Dict[str, Tensor | None],
+        alpha: float,
+    ) -> Tensor:
+        """Apply a given alpha blend weight to precomputed top-K contextual scores."""
+        final_similarity = base_similarity.float().clone()
+        ids = precomputed["ids"]
+        if ids is None or ids.numel() == 0:
+            return final_similarity
+
+        alpha_f = float(alpha)
+        base_topk = precomputed["base_topk"]
+        ctx_topk = precomputed["ctx_topk"]
+        outside_max = precomputed["outside_max"]
+        assert base_topk is not None and ctx_topk is not None
+
+        adj = alpha_f * base_topk + (1.0 - alpha_f) * ctx_topk
+        placed = self._place_reranked_scores(adj, outside_max)
+
+        dev = final_similarity.device
+        final_similarity.scatter_(
+            1,
+            ids.to(device=dev),
+            placed.to(device=dev, dtype=final_similarity.dtype),
+        )
+        return final_similarity

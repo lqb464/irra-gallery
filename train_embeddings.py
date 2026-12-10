@@ -54,6 +54,17 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--eval_period", type=int, default=1)
     parser.add_argument("--eval-after-epoch", type=int, default=0)
+    parser.add_argument(
+        "--eval_only",
+        action="store_true",
+        help="Skip training, load --ckpt, and run evaluation / alpha sweep.",
+    )
+    parser.add_argument(
+        "--ckpt",
+        type=str,
+        default="",
+        help="Checkpoint .pth file to load for --eval_only.",
+    )
 
     ######################## multi-branch input ########################
     parser.add_argument(
@@ -86,6 +97,19 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--neighbor_k", type=int, default=0)
     parser.add_argument("--memory_layers", type=int, default=1)
     parser.add_argument("--rerank_alpha", type=str, default="0.2")
+    parser.add_argument(
+        "--alpha_sweep",
+        action="store_true",
+        help="Sweep rerank_alpha from --alpha_min to --alpha_max with step --alpha_step on best checkpoint (or loaded --ckpt).",
+    )
+    parser.add_argument("--alpha_min", type=float, default=0.0)
+    parser.add_argument("--alpha_max", type=float, default=1.0)
+    parser.add_argument("--alpha_step", type=float, default=0.1)
+    parser.add_argument(
+        "--alpha_sweep_each_epoch",
+        action="store_true",
+        help="Run alpha sweep at every evaluated epoch to track per-alpha best R@1 and mAP across epochs.",
+    )
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--rerank_temperature", type=float, default=0.07)
     parser.add_argument("--rerank_dropout", type=float, default=0.3)
@@ -140,6 +164,20 @@ def resolve_topk(spec: str | int, gallery_count: int) -> int:
     if val <= 0:
         return gallery_count
     return min(val, gallery_count)
+
+
+def build_alpha_grid(alpha_min: float, alpha_max: float, alpha_step: float) -> list[float]:
+    if not (0.0 <= alpha_min <= alpha_max <= 1.0):
+        raise ValueError(
+            f"Expected 0.0 <= alpha_min <= alpha_max <= 1.0, got ({alpha_min}, {alpha_max})"
+        )
+    if alpha_step <= 0.0:
+        raise ValueError(f"alpha_step must be positive, got {alpha_step}")
+    n_steps = int(math.floor((alpha_max - alpha_min) / alpha_step + 1e-9))
+    grid = [round(min(alpha_max, alpha_min + i * alpha_step), 6) for i in range(n_steps + 1)]
+    if abs(grid[-1] - alpha_max) > 1e-6:
+        grid.append(round(alpha_max, 6))
+    return grid
 
 
 class EmbeddingReranker(nn.Module):
@@ -447,6 +485,78 @@ class EmbeddingEvaluator:
         self.logger.info("\n" + str(table))
         return results
 
+    def _ensure_base_row(self) -> Tuple[float, float, float, float, float]:
+        if self._cached_base_row is None:
+            cmc, mean_ap, mean_inp, _ = rank(
+                similarity=self.base_similarity,
+                q_pids=self.q_pids,
+                g_pids=self.g_pids,
+                max_rank=10,
+                get_mAP=True,
+            )
+            self._cached_base_row = (
+                float(cmc[0].item()),
+                float(cmc[4].item()),
+                float(cmc[9].item()),
+                float(mean_ap.item()),
+                float(mean_inp.item()),
+            )
+        return self._cached_base_row
+
+    def eval_alpha_sweep(
+        self, model: EmbeddingReranker, alphas: list[float], log_table: bool = True
+    ) -> list[dict]:
+        model.eval()
+        b_r1, _, _, b_map, _ = self._ensure_base_row()
+        precomputed = model.gallery_context.precompute_topk_ctx(
+            self.q_feats,
+            self.g_feats,
+            self.base_similarity,
+            eval_topk=self.eval_topk,
+        )
+
+        rows: list[dict] = []
+        table = PrettyTable(["alpha", "R1", "R5", "R10", "mAP", "mINP", "dR1", "dmAP"])
+        for a in alphas:
+            scores = model.gallery_context.apply_alpha_to_precomputed(
+                self.base_similarity, precomputed, a
+            )
+            cmc, mean_ap, mean_inp, _ = rank(
+                similarity=scores,
+                q_pids=self.q_pids,
+                g_pids=self.g_pids,
+                max_rank=10,
+                get_mAP=True,
+            )
+            del scores
+            r1 = float(cmc[0].item())
+            r5 = float(cmc[4].item())
+            r10 = float(cmc[9].item())
+            m_ap = float(mean_ap.item())
+            m_inp = float(mean_inp.item())
+            row = {
+                "alpha": a,
+                "R1": r1,
+                "R5": r5,
+                "R10": r10,
+                "mAP": m_ap,
+                "mINP": m_inp,
+                "dR1": r1 - b_r1,
+                "dmAP": m_ap - b_map,
+            }
+            rows.append(row)
+            table.add_row([a, r1, r5, r10, m_ap, m_inp, row["dR1"], row["dmAP"]])
+
+        if log_table:
+            table.custom_format["alpha"] = lambda f, v: f"{v:.2f}"
+            for col in ("R1", "R5", "R10", "mAP", "mINP"):
+                table.custom_format[col] = lambda f, v: f"{v:.3f}"
+            for col in ("dR1", "dmAP"):
+                table.custom_format[col] = lambda f, v: f"{v:+.3f}"
+            self.logger.info("\n" + str(table))
+
+        return rows
+
 
 def main() -> None:
     args = get_args()
@@ -476,9 +586,14 @@ def main() -> None:
                     or message.startswith("Pre-extracted ")
                     or message.startswith("GalleryContext ")
                     or message.startswith("Best summary ")
+                    or message.startswith("Alpha sweep ")
                 )
             if record.name == "IRRA.eval":
-                return "task" in message and "R1" in message and "mAP" in message
+                return (
+                    ("task" in message or "alpha" in message)
+                    and "R1" in message
+                    and "mAP" in message
+                )
             return False
 
     for handler in logger.handlers:
@@ -496,6 +611,62 @@ def main() -> None:
         if args.eval_candidate_topk is not None
         else min(train_topk, num_test_imgs)
     )
+    alphas = (
+        build_alpha_grid(args.alpha_min, args.alpha_max, args.alpha_step)
+        if (args.alpha_sweep or args.alpha_sweep_each_epoch)
+        else []
+    )
+
+    if args.eval_only:
+        if not args.ckpt or not op.isfile(args.ckpt):
+            raise FileNotFoundError(f"--eval_only requires a valid --ckpt file, got: {args.ckpt!r}")
+        try:
+            ckpt_obj = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+        except TypeError:
+            ckpt_obj = torch.load(args.ckpt, map_location="cpu")
+        raw_sd = ckpt_obj["model"] if isinstance(ckpt_obj, dict) and "model" in ckpt_obj else ckpt_obj
+        state_dict = {
+            (k[7:] if k.startswith("module.") else k): v for k, v in raw_sd.items()
+        }
+
+        eval_branch_mode = args.branch_mode
+        if "gallery_context.in_proj.weight" not in state_dict and eval_branch_mode == "auto":
+            eval_branch_mode = "global_only"
+
+        evaluator = EmbeddingEvaluator(
+            bundle["test"], eval_branch_mode, aux_weight, device, eval_topk=eval_topk
+        )
+
+        ckpt_args = argparse.Namespace(**vars(args))
+        ckpt_args.disable_type_embed = "gallery_context.type_embed.weight" not in state_dict
+        ckpt_args.disable_rank_embed = "gallery_context.rank_embed.weight" not in state_dict
+        ckpt_args.disable_transformer = not any(
+            k.startswith("gallery_context.memory_encoder.") for k in state_dict
+        )
+        if "gallery_context.rank_embed.weight" in state_dict:
+            model_topk = int(state_dict["gallery_context.rank_embed.weight"].shape[0]) - 1
+        else:
+            model_topk = train_topk
+
+        input_dim = int(evaluator.g_feats.shape[1])
+        model = EmbeddingReranker(ckpt_args, input_dim=input_dim, candidate_topk=model_topk).to(device)
+        model.load_state_dict(state_dict, strict=True)
+        train_logger.info(
+            f"Alpha sweep eval-only loaded {args.ckpt} | baseline={baseline} dataset={dataset_name} "
+            f"model_K={model_topk} eval_K={eval_topk}"
+        )
+        evaluator.eval(model)
+        if args.alpha_sweep:
+            sweep_rows = evaluator.eval_alpha_sweep(model, alphas, log_table=True)
+            best_r1_row = max(sweep_rows, key=lambda r: r["R1"])
+            best_map_row = max(sweep_rows, key=lambda r: r["mAP"])
+            train_logger.info(
+                f"Alpha sweep best ({baseline} on {dataset_name}) | "
+                f"best R@1={best_r1_row['R1']:.3f} (alpha={best_r1_row['alpha']:.2f}, dR1={best_r1_row['dR1']:+.3f}) | "
+                f"best mAP={best_map_row['mAP']:.3f} (alpha={best_map_row['alpha']:.2f}, dmAP={best_map_row['dmAP']:+.3f})"
+            )
+        return
+
     if train_topk > 1000 and not args.disable_transformer and args.memory_layers > 0:
         approx_gb_1q = 8 * 4 * ((train_topk + 1) ** 2) / 1e9
         train_logger.warning(
@@ -567,6 +738,11 @@ def main() -> None:
     best_gal_map_ep = 0
     best_ctx_r1 = -1.0
     best_ctx_map = -1.0
+    per_alpha_best = (
+        {a: {"r1": -1.0, "r1_ep": 0, "map": -1.0, "map_ep": 0} for a in alphas}
+        if args.alpha_sweep_each_epoch
+        else {}
+    )
 
     for epoch in range(1, args.num_epoch + 1):
         for meter in meters.values():
@@ -634,6 +810,16 @@ def main() -> None:
                 ctx_r1, ctx_map = eval_res["t2i-ctx"]
                 best_ctx_r1 = max(best_ctx_r1, ctx_r1)
                 best_ctx_map = max(best_ctx_map, ctx_map)
+            if args.alpha_sweep_each_epoch:
+                ep_rows = evaluator.eval_alpha_sweep(model, alphas, log_table=False)
+                for row in ep_rows:
+                    st = per_alpha_best[row["alpha"]]
+                    if row["R1"] > st["r1"]:
+                        st["r1"] = row["R1"]
+                        st["r1_ep"] = epoch
+                    if row["mAP"] > st["map"]:
+                        st["map"] = row["mAP"]
+                        st["map_ep"] = epoch
 
         parts = [
             f"Epoch {epoch}/{args.num_epoch}",
@@ -654,6 +840,41 @@ def main() -> None:
     if best_ctx_r1 >= 0.0:
         summary += f" | ctx Best R@1={best_ctx_r1:.3f} | ctx Best mAP={best_ctx_map:.3f}"
     train_logger.info(summary)
+
+    if args.alpha_sweep_each_epoch and per_alpha_best:
+        b_r1, _, _, b_map, _ = evaluator._ensure_base_row()
+        ep_table = PrettyTable(["alpha", "BestR1", "ep_R1", "dR1", "BestmAP", "ep_mAP", "dmAP"])
+        for a in alphas:
+            st = per_alpha_best[a]
+            ep_table.add_row(
+                [a, st["r1"], st["r1_ep"], st["r1"] - b_r1, st["map"], st["map_ep"], st["map"] - b_map]
+            )
+        ep_table.custom_format["alpha"] = lambda f, v: f"{v:.2f}"
+        for col in ("BestR1", "BestmAP"):
+            ep_table.custom_format[col] = lambda f, v: f"{v:.3f}"
+        for col in ("dR1", "dmAP"):
+            ep_table.custom_format[col] = lambda f, v: f"{v:+.3f}"
+        train_logger.info("Alpha sweep per-epoch best across all epochs:")
+        evaluator.logger.info("\n" + str(ep_table))
+
+    if args.alpha_sweep:
+        best_ckpt = op.join(args.output_dir, "best.pth")
+        if op.isfile(best_ckpt):
+            try:
+                ckpt_obj = torch.load(best_ckpt, map_location="cpu", weights_only=False)
+            except TypeError:
+                ckpt_obj = torch.load(best_ckpt, map_location="cpu")
+            raw_sd = ckpt_obj["model"] if isinstance(ckpt_obj, dict) and "model" in ckpt_obj else ckpt_obj
+            model.load_state_dict(raw_sd, strict=True)
+        train_logger.info(f"Alpha sweep on best.pth (ep {best_gal_r1_ep}):")
+        sweep_rows = evaluator.eval_alpha_sweep(model, alphas, log_table=True)
+        best_r1_row = max(sweep_rows, key=lambda r: r["R1"])
+        best_map_row = max(sweep_rows, key=lambda r: r["mAP"])
+        train_logger.info(
+            f"Alpha sweep best ({baseline} on {dataset_name}) | "
+            f"best R@1={best_r1_row['R1']:.3f} (alpha={best_r1_row['alpha']:.2f}, dR1={best_r1_row['dR1']:+.3f}) | "
+            f"best mAP={best_map_row['mAP']:.3f} (alpha={best_map_row['alpha']:.2f}, dmAP={best_map_row['dmAP']:+.3f})"
+        )
 
 
 if __name__ == "__main__":
