@@ -78,7 +78,11 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--rerank_temperature", type=float, default=0.07)
     parser.add_argument("--rerank_dropout", type=float, default=0.3)
+    parser.add_argument("--disable_type_embed", action="store_true",
+                        help="disable learnable modality type embeddings (component b)")
     parser.add_argument("--disable_rank_embed", action="store_true")
+    parser.add_argument("--disable_transformer", action="store_true",
+                        help="disable Transformer encoder block (component d); falls back to linear out_proj")
     parser.add_argument("--rank_embed_dropout", type=float, default=0.5)
     parser.add_argument("--rerank_feat_noise", type=float, default=0.01)
     parser.add_argument("--rerank_label_smoothing", type=float, default=0.05)
@@ -126,6 +130,8 @@ class EmbeddingReranker(nn.Module):
             feat_noise=args.rerank_feat_noise,
             label_smoothing=args.rerank_label_smoothing,
             input_dim=input_dim,
+            use_type_embed=not args.disable_type_embed,
+            use_transformer=(not args.disable_transformer and args.memory_layers > 0),
         )
 
     def forward(self, query_feats, cand_feats, base_scores, pos_mask):
@@ -443,9 +449,20 @@ def main() -> None:
         if model.gallery_context.in_proj is not None
         else 0
     )
+    active_parts = []
+    if args.rerank_feat_noise > 0.0:
+        active_parts.append("a")
+    if not args.disable_type_embed:
+        active_parts.append("b")
+    if not args.disable_rank_embed:
+        active_parts.append("c")
+    if not args.disable_transformer and args.memory_layers > 0:
+        active_parts.append("d")
+    comp_tag = "+".join(active_parts) if active_parts else "none"
+
     train_logger.info(
         f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
-        f"input_dim={input_dim}, embed_dim={args.embed_dim}) | "
+        f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}) | "
         f"baseline={baseline} dataset={dataset_name} aux_weight={aux_weight:.2f}"
     )
 

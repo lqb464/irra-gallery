@@ -33,6 +33,11 @@ class IRRA(nn.Module):
                 rank_embed_dropout=getattr(args, 'rank_embed_dropout', 0.5),
                 feat_noise=getattr(args, 'rerank_feat_noise', 0.01),
                 label_smoothing=getattr(args, 'rerank_label_smoothing', 0.0),
+                use_type_embed=not getattr(args, 'disable_type_embed', False),
+                use_transformer=(
+                    not getattr(args, 'disable_transformer', False)
+                    and args.memory_layers > 0
+                ),
             )
 
         if 'id' in args.loss_names:

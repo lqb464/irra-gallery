@@ -44,8 +44,12 @@ def get_args():
                         help="temperature for listwise cross-entropy reranking loss")
     parser.add_argument("--rerank_dropout", type=float, default=0.2,
                         help="dropout rate in the reranker transformer encoder")
+    parser.add_argument("--disable_type_embed", action="store_true",
+                        help="disable learnable modality type embeddings")
     parser.add_argument("--disable_rank_embed", action="store_true",
                         help="disable learnable rank embeddings")
+    parser.add_argument("--disable_transformer", action="store_true",
+                        help="disable Transformer encoder block")
     parser.add_argument("--rank_embed_dropout", type=float, default=0.5,
                         help="probability of dropping rank embeddings per query during training to avoid Rank=1 shortcut learning")
     parser.add_argument("--rerank_feat_noise", type=float, default=0.01,

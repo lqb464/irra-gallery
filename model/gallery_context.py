@@ -40,10 +40,14 @@ class GalleryContext(nn.Module):
         feat_noise: float = 0.01,
         label_smoothing: float = 0.0,
         input_dim: int | None = None,
+        use_type_embed: bool = True,
+        use_transformer: bool = True,
     ) -> None:
         super().__init__()
-        if candidate_topk < 1 or memory_layers < 1:
-            raise ValueError("candidate_topk and memory_layers must be positive")
+        if candidate_topk < 1:
+            raise ValueError("candidate_topk must be positive")
+        if memory_layers < 0:
+            raise ValueError("memory_layers must be non-negative")
         if embed_dim % 8:
             raise ValueError("embed_dim must be divisible by 8")
         if rerank_temperature <= 0:
@@ -59,6 +63,10 @@ class GalleryContext(nn.Module):
         self.input_dim = embed_dim if input_dim is None else int(input_dim)
         if self.input_dim < 1:
             raise ValueError("input_dim must be positive")
+
+        self.use_type_embed = bool(use_type_embed)
+        self.use_rank_embed = bool(use_rank_embed)
+        self.use_transformer = bool(use_transformer) and (memory_layers > 0)
 
         self.candidate_topk = candidate_topk
         self.neighbor_k = neighbor_k
@@ -93,10 +101,13 @@ class GalleryContext(nn.Module):
                 "_fixed_rerank_alpha", torch.tensor(alpha_val, dtype=torch.float32)
             )
 
-        self.type_embed = nn.Embedding(2, embed_dim)
-        nn.init.normal_(self.type_embed.weight, std=0.005)
+        if self.use_type_embed:
+            self.type_embed = nn.Embedding(2, embed_dim)
+            nn.init.normal_(self.type_embed.weight, std=0.005)
+        else:
+            self.type_embed = None
 
-        if use_rank_embed:
+        if self.use_rank_embed:
             max_rank_tokens = 1 + candidate_topk * (1 + max(0, neighbor_k))
             self.rank_embed = nn.Embedding(max_rank_tokens, embed_dim)
             nn.init.normal_(self.rank_embed.weight, std=0.005)
@@ -106,21 +117,24 @@ class GalleryContext(nn.Module):
         self.input_norm = nn.LayerNorm(embed_dim)
         self.input_dropout = nn.Dropout(dropout)
 
-        layer = nn.TransformerEncoderLayer(
-            d_model=embed_dim,
-            nhead=8,
-            dim_feedforward=embed_dim * 2,
-            dropout=dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        self.memory_encoder = nn.TransformerEncoder(
-            layer,
-            num_layers=memory_layers,
-            norm=nn.LayerNorm(embed_dim),
-            enable_nested_tensor=False,
-        )
+        if self.use_transformer:
+            layer = nn.TransformerEncoderLayer(
+                d_model=embed_dim,
+                nhead=8,
+                dim_feedforward=embed_dim * 2,
+                dropout=dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.memory_encoder = nn.TransformerEncoder(
+                layer,
+                num_layers=memory_layers,
+                norm=nn.LayerNorm(embed_dim),
+                enable_nested_tensor=False,
+            )
+        else:
+            self.memory_encoder = None
 
         # Dedicated projection space initialized near identity
         self.out_proj = nn.Linear(embed_dim, embed_dim)
@@ -188,9 +202,10 @@ class GalleryContext(nn.Module):
         seq = torch.cat([q_norm.unsqueeze(1), c_norm], dim=1)  # [B, 1+K, D]
         batch_size, seq_len, _ = seq.shape
 
-        type_ids = torch.ones(seq_len, dtype=torch.long, device=target_device)
-        type_ids[0] = 0
-        seq = seq + self.type_embed(type_ids).to(dtype=dtype).unsqueeze(0)
+        if self.type_embed is not None:
+            type_ids = torch.ones(seq_len, dtype=torch.long, device=target_device)
+            type_ids[0] = 0
+            seq = seq + self.type_embed(type_ids).to(dtype=dtype).unsqueeze(0)
 
         if self.rank_embed is not None:
             rank_ids = torch.arange(seq_len, device=target_device).clamp(
@@ -206,7 +221,7 @@ class GalleryContext(nn.Module):
             seq = seq + rank_emb
 
         seq = self.input_dropout(self.input_norm(seq))
-        contextual = self.memory_encoder(seq)
+        contextual = self.memory_encoder(seq) if self.memory_encoder is not None else seq
 
         q_prime = self._normalize(self.out_proj(contextual[:, 0]))
         c_prime = self._normalize(self.out_proj(contextual[:, 1:]))
