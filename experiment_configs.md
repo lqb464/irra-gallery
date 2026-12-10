@@ -23,6 +23,16 @@
 [Phần 5] (Tiện ích) Quét lại α độc lập bằng --eval_only trên bất kỳ best.pth nào (~2–5s)
 ```
 
+### Chạy nhanh bằng Notebook Kaggle (`notebooks/` — mỗi phần 1 Save & Run All)
+
+| Phần | Notebook | Input cần gắn trên Kaggle | Output chính |
+|---|---|---|---|
+| **Phần 0** | [00_export_embeddings_and_lr_sweep.ipynb](notebooks/00_export_embeddings_and_lr_sweep.ipynb) | `tbps-benchmark` + các checkpoint baseline | `/kaggle/working/embeddings/*.pt` + `phase0_summary.md` |
+| **Phần 1** | [01_ablation_16_configs.ipynb](notebooks/01_ablation_16_configs.ipynb) | Output Notebook 00 (chứa `irra_rstpreid.pt`) | `ablation_16_summary.md` |
+| **Phần 2** | [02_topk_sensitivity.ipynb](notebooks/02_topk_sensitivity.ipynb) | Output Notebook 00 (chứa `irra_rstpreid.pt`) | `topk_sensitivity_summary.md` |
+| **Phần 3** | [03_multi_baseline_5x3.ipynb](notebooks/03_multi_baseline_5x3.ipynb) | Output Notebook 00 (chứa toàn bộ `.pt`) | `multi_baseline_5x3_summary.md` + `best.pth` 5×3 |
+| **Phần 4** | [04_cross_dataset_4A_4B_4C.ipynb](notebooks/04_cross_dataset_4A_4B_4C.ipynb) | `tbps-benchmark` + ckpt gốc + Output Notebook 00 & 03 | `cross_dataset_summary.md` (4A / 4B / 4C) |
+
 > **Lưu ý về `--alpha_sweep` & `--alpha_sweep_each_epoch`**:
 > - Khi `--rerank_alpha` cố định (vd `0.2`), hàm loss lúc train tối ưu trực tiếp trên `ctx_scores` (không phụ thuộc vào $\alpha$), nên `--alpha_sweep` chỉ tính lại ở bước eval trên `best.pth` (~2–5 giây).
 > - Bật thêm `--alpha_sweep_each_epoch` trên `RSTPReid` / `CUHK-PEDES` rất nhanh (~5–40 giây cả 20 epoch) để xem luôn **đỉnh theo từng epoch cho từng $\alpha$**. Riêng `ICFG-PEDES` ($19,848 \times 19,848$) chỉ nên dùng `--alpha_sweep` ở cuối `best.pth`.
