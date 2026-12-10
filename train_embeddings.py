@@ -71,7 +71,18 @@ def get_args() -> argparse.Namespace:
 
     ######################## gallery-context architecture ########################
     parser.add_argument("--embed_dim", type=int, default=512)
-    parser.add_argument("--candidate_topk", type=int, default=10)
+    parser.add_argument(
+        "--candidate_topk",
+        type=str,
+        default="10",
+        help="Top-K candidates during training (positive int or 'all').",
+    )
+    parser.add_argument(
+        "--eval_candidate_topk",
+        type=str,
+        default=None,
+        help="Optional override for Top-K during evaluation (positive int or 'all'; defaults to --candidate_topk).",
+    )
     parser.add_argument("--neighbor_k", type=int, default=0)
     parser.add_argument("--memory_layers", type=int, default=1)
     parser.add_argument("--rerank_alpha", type=str, default="0.2")
@@ -89,6 +100,12 @@ def get_args() -> argparse.Namespace:
 
     ######################## solver & scheduler (defaults: bs=256, 20 epochs) ########################
     parser.add_argument("--batch_size", type=int, default=256)
+    parser.add_argument(
+        "--grad_accum_steps",
+        type=int,
+        default=1,
+        help="Split each effective batch into N micro-batches to reduce peak VRAM at large K.",
+    )
     parser.add_argument("--num_epoch", type=int, default=20)
     parser.add_argument("--lr-total-epochs", type=int, default=None)
     parser.add_argument("--optimizer", type=str, default="AdamW", help="[SGD, Adam, AdamW]")
@@ -112,14 +129,27 @@ def get_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def resolve_topk(spec: str | int, gallery_count: int) -> int:
+    if isinstance(spec, str):
+        text = spec.strip().lower()
+        if text == "all":
+            return gallery_count
+        val = int(text)
+    else:
+        val = int(spec)
+    if val <= 0:
+        return gallery_count
+    return min(val, gallery_count)
+
+
 class EmbeddingReranker(nn.Module):
     """Lightweight wrapper exposing `self.gallery_context` for solver/build.py compatibility."""
 
-    def __init__(self, args: argparse.Namespace, input_dim: int) -> None:
+    def __init__(self, args: argparse.Namespace, input_dim: int, candidate_topk: int) -> None:
         super().__init__()
         self.gallery_context = GalleryContext(
             embed_dim=args.embed_dim,
-            candidate_topk=args.candidate_topk,
+            candidate_topk=candidate_topk,
             neighbor_k=args.neighbor_k,
             memory_layers=args.memory_layers,
             rerank_alpha=args.rerank_alpha,
@@ -142,9 +172,15 @@ class EmbeddingReranker(nn.Module):
             pos_mask=pos_mask,
         )
 
-    def rerank_similarity(self, q_feats, g_feats, base_similarity, return_ctx=False):
+    def rerank_similarity(
+        self, q_feats, g_feats, base_similarity, return_ctx=False, eval_topk=None
+    ):
         return self.gallery_context.rerank_scores(
-            q_feats, g_feats, base_similarity, return_ctx=return_ctx
+            q_feats,
+            g_feats,
+            base_similarity,
+            return_ctx=return_ctx,
+            eval_topk=eval_topk,
         )
 
 
@@ -314,8 +350,12 @@ class EmbeddingEvaluator:
         branch_mode: str,
         aux_weight: float,
         device: torch.device,
+        eval_topk: int | None = None,
     ) -> None:
         self.logger = logging.getLogger("IRRA.eval")
+        self.device = device
+        self.eval_topk = eval_topk
+        self.last_rerank_ms_per_q = 0.0
         q_in, g_in, q_pids, g_pids, base_sim, _ = _build_split_inputs(
             test_split, branch_mode, aux_weight, device, compute_full_sim=True
         )
@@ -370,18 +410,35 @@ class EmbeddingEvaluator:
         results["t2i-base"] = (b_r1, b_map)
 
         alpha_val = float(model.gallery_context.rerank_alpha.detach().cpu())
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
         if alpha_val > 0.0:
             gal_scores, ctx_scores = model.rerank_similarity(
-                self.q_feats, self.g_feats, self.base_similarity, return_ctx=True
+                self.q_feats,
+                self.g_feats,
+                self.base_similarity,
+                return_ctx=True,
+                eval_topk=self.eval_topk,
             )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            self.last_rerank_ms_per_q = (time.perf_counter() - t0) * 1000.0 / max(1, len(self.q_pids))
             results["t2i-gallery"] = add_row("t2i-gallery", gal_scores)
             del gal_scores
             results["t2i-ctx"] = add_row("t2i-ctx", ctx_scores)
             del ctx_scores
         else:
             gal_scores = model.rerank_similarity(
-                self.q_feats, self.g_feats, self.base_similarity, return_ctx=False
+                self.q_feats,
+                self.g_feats,
+                self.base_similarity,
+                return_ctx=False,
+                eval_topk=self.eval_topk,
             )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
+            self.last_rerank_ms_per_q = (time.perf_counter() - t0) * 1000.0 / max(1, len(self.q_pids))
             results["t2i-gallery"] = add_row("t2i-gallery", gal_scores)
             del gal_scores
 
@@ -431,18 +488,36 @@ def main() -> None:
     save_train_configs(args.output_dir, args)
 
     train_logger = logging.getLogger("IRRA.train")
+    num_train_imgs = int(bundle["train"]["gallery_feats"].shape[0])
+    num_test_imgs = int(bundle["test"]["gallery_feats"].shape[0])
+    train_topk = resolve_topk(args.candidate_topk, num_train_imgs)
+    eval_topk = (
+        resolve_topk(args.eval_candidate_topk, num_test_imgs)
+        if args.eval_candidate_topk is not None
+        else min(train_topk, num_test_imgs)
+    )
+    if train_topk > 1000 and not args.disable_transformer and args.memory_layers > 0:
+        approx_gb_1q = 8 * 4 * ((train_topk + 1) ** 2) / 1e9
+        train_logger.warning(
+            f"Large train_K={train_topk} with Transformer enabled requires O(L^2) self-attention "
+            f"(~{approx_gb_1q:.2f} GB per query attention tensor alone) and may OOM on a 16GB GPU. "
+            f"Consider smaller --candidate_topk (e.g., 100) with --eval_candidate_topk all, or --disable_transformer."
+        )
+
     train_cache = prepare_train_cache(
         bundle["train"],
         args.branch_mode,
         aux_weight,
-        args.candidate_topk,
+        train_topk,
         device,
         train_logger,
     )
-    evaluator = EmbeddingEvaluator(bundle["test"], args.branch_mode, aux_weight, device)
+    evaluator = EmbeddingEvaluator(
+        bundle["test"], args.branch_mode, aux_weight, device, eval_topk=eval_topk
+    )
 
     input_dim = int(train_cache["gallery_feats"].shape[1])
-    model = EmbeddingReranker(args, input_dim=input_dim).to(device)
+    model = EmbeddingReranker(args, input_dim=input_dim, candidate_topk=train_topk).to(device)
     total_params = sum(p.numel() for p in model.gallery_context.parameters() if p.requires_grad)
     in_proj_params = (
         sum(p.numel() for p in model.gallery_context.in_proj.parameters())
@@ -462,7 +537,8 @@ def main() -> None:
 
     train_logger.info(
         f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
-        f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}) | "
+        f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}, "
+        f"train_K={train_topk}, eval_K={eval_topk}, grad_accum={args.grad_accum_steps}) | "
         f"baseline={baseline} dataset={dataset_name} aux_weight={aux_weight:.2f}"
     )
 
@@ -501,24 +577,37 @@ def main() -> None:
         gen.manual_seed(epoch * 10007 + 42)
         perm = torch.randperm(num_active, generator=gen).to(device=query_feats.device)
 
+        accum = max(1, int(args.grad_accum_steps))
         for start in range(0, perm.numel(), args.batch_size):
             idx = perm[start : start + args.batch_size]
-            q_batch = query_feats[idx].to(device=device, dtype=torch.float32)
-            c_idx = topk_indices[idx].to(device=gallery_feats.device)
-            c_batch = gallery_feats[c_idx].to(device=device, dtype=torch.float32)
-            base_batch = topk_base[idx].to(device=device)
-            pos_batch = topk_pos[idx].to(device=device)
-
-            ret = model(q_batch, c_batch, base_batch, pos_batch)
-            total_loss = ret["rank"] * args.gallery_loss_weight
-
-            bs = idx.numel()
-            meters["gallery_rank_loss"].update(meter_scalar(total_loss), bs)
-            meters["gallery_ctx_acc"].update(meter_scalar(ret["ctx_acc"]), bs)
-            meters["gallery_candidate_count"].update(meter_scalar(ret["candidate_count"]), bs)
-
+            bs_eff = idx.numel()
             optimizer.zero_grad()
-            total_loss.backward()
+
+            micro_batches = (
+                [idx]
+                if (accum == 1 or bs_eff <= 1)
+                else [mb for mb in torch.tensor_split(idx, accum) if mb.numel() > 0]
+            )
+            for mb_idx in micro_batches:
+                q_batch = query_feats[mb_idx].to(device=device, dtype=torch.float32)
+                c_idx = topk_indices[mb_idx].to(device=gallery_feats.device)
+                c_batch = gallery_feats[c_idx].to(device=device, dtype=torch.float32)
+                base_batch = topk_base[mb_idx].to(device=device)
+                pos_batch = topk_pos[mb_idx].to(device=device)
+
+                ret = model(q_batch, c_batch, base_batch, pos_batch)
+                total_loss = ret["rank"] * args.gallery_loss_weight
+
+                mb_bs = mb_idx.numel()
+                meters["gallery_rank_loss"].update(meter_scalar(total_loss), mb_bs)
+                meters["gallery_ctx_acc"].update(meter_scalar(ret["ctx_acc"]), mb_bs)
+                meters["gallery_candidate_count"].update(
+                    meter_scalar(ret["candidate_count"]), mb_bs
+                )
+
+                scaled_loss = total_loss * (mb_bs / bs_eff)
+                scaled_loss.backward()
+
             torch.nn.utils.clip_grad_norm_(gallery_params, max_norm=1.0)
             optimizer.step()
 
@@ -553,6 +642,8 @@ def main() -> None:
             f"gallery_candidate_count={meters['gallery_candidate_count'].avg:.4f}",
             f"rerank_alpha={learned_alpha:.4f}",
         ]
+        if epoch >= args.eval_after_epoch and epoch % args.eval_period == 0:
+            parts.append(f"rerank_ms/q={evaluator.last_rerank_ms_per_q:.3f}")
         train_logger.info(" | ".join(parts))
 
     summary = (

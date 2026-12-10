@@ -371,6 +371,7 @@ class GalleryContext(nn.Module):
         base_similarity: Tensor,
         return_ctx: bool = False,
         chunk_size: int = 256,
+        eval_topk: int | None = None,
     ) -> Tensor | tuple[Tensor, Tensor]:
         """Return blended similarity matrix (and optional pure contextual matrix) for the full gallery."""
         final_similarity = base_similarity.float().clone()
@@ -382,10 +383,16 @@ class GalleryContext(nn.Module):
 
         if self.neighbor_k == 0:
             target_device = self.out_proj.weight.device
-            k = min(self.candidate_topk, gallery_count)
+            topk_cfg = self.candidate_topk if eval_topk is None else int(eval_topk)
+            k = gallery_count if topk_cfg <= 0 else min(topk_cfg, gallery_count)
+            if self.use_transformer:
+                max_attn_elems = 16_000_000
+                eff_chunk = max(1, min(chunk_size, max_attn_elems // ((k + 1) * (k + 1))))
+            else:
+                eff_chunk = chunk_size
             num_queries = text_features.shape[0]
-            for start in range(0, num_queries, chunk_size):
-                end = min(start + chunk_size, num_queries)
+            for start in range(0, num_queries, eff_chunk):
+                end = min(start + eff_chunk, num_queries)
                 sim_chunk = base_similarity[start:end].to(
                     device=target_device, non_blocking=True
                 )
