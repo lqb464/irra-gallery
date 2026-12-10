@@ -1,0 +1,552 @@
+"""Unified Plug-and-Play Enhanced-Simple trainer operating on pre-extracted .pt embeddings."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import os
+import os.path as op
+import random
+import time
+from typing import Dict, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from prettytable import PrettyTable
+from torch.utils.tensorboard import SummaryWriter
+
+from model.gallery_context import GalleryContext
+from solver import build_lr_scheduler, build_optimizer
+from utils.checkpoint import Checkpointer
+from utils.iotools import save_train_configs
+from utils.logger import setup_logger
+from utils.meter import AverageMeter
+from utils.metrics import rank
+
+
+def set_seed(seed: int = 1) -> None:
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = True
+
+
+def meter_scalar(value) -> float:
+    if torch.is_tensor(value):
+        return value.detach().item()
+    return float(value)
+
+
+def get_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train Enhanced-Simple reranker on pre-extracted .pt baseline embeddings."
+    )
+    ######################## general settings ########################
+    parser.add_argument("--embeddings_file", required=True, help="Path to exported .pt embedding bundle.")
+    parser.add_argument("--name", default="es_embed", help="Experiment name.")
+    parser.add_argument("--output_dir", default="logs", help="Output directory.")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--eval_period", type=int, default=1)
+    parser.add_argument("--eval-after-epoch", type=int, default=0)
+
+    ######################## multi-branch input ########################
+    parser.add_argument(
+        "--branch_mode",
+        default="auto",
+        choices=["auto", "concat_proj", "global_only"],
+        help="How to feed dual-branch baselines (RDE, ITSELF+grab) into GalleryContext.",
+    )
+    parser.add_argument(
+        "--aux_weight",
+        type=float,
+        default=None,
+        help="Optional override for auxiliary branch weight (default: value stored in .pt).",
+    )
+
+    ######################## gallery-context architecture ########################
+    parser.add_argument("--embed_dim", type=int, default=512)
+    parser.add_argument("--candidate_topk", type=int, default=10)
+    parser.add_argument("--neighbor_k", type=int, default=0)
+    parser.add_argument("--memory_layers", type=int, default=1)
+    parser.add_argument("--rerank_alpha", type=str, default="0.2")
+    parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
+    parser.add_argument("--rerank_temperature", type=float, default=0.07)
+    parser.add_argument("--rerank_dropout", type=float, default=0.3)
+    parser.add_argument("--disable_rank_embed", action="store_true")
+    parser.add_argument("--rank_embed_dropout", type=float, default=0.5)
+    parser.add_argument("--rerank_feat_noise", type=float, default=0.01)
+    parser.add_argument("--rerank_label_smoothing", type=float, default=0.05)
+
+    ######################## solver & scheduler (defaults: bs=256, 20 epochs) ########################
+    parser.add_argument("--batch_size", type=int, default=256)
+    parser.add_argument("--num_epoch", type=int, default=20)
+    parser.add_argument("--lr-total-epochs", type=int, default=None)
+    parser.add_argument("--optimizer", type=str, default="AdamW", help="[SGD, Adam, AdamW]")
+    parser.add_argument("--lr", type=float, default=4e-5)
+    parser.add_argument("--lr_factor", type=float, default=5.0)
+    parser.add_argument("--bias_lr_factor", type=float, default=2.0)
+    parser.add_argument("--weight_decay", type=float, default=1e-3)
+    parser.add_argument("--weight_decay_bias", type=float, default=0.0)
+    parser.add_argument("--alpha", type=float, default=0.9)
+    parser.add_argument("--beta", type=float, default=0.999)
+    parser.add_argument("--momentum", type=float, default=0.9)
+    parser.add_argument("--lrscheduler", type=str, default="cosine")
+    parser.add_argument("--warmup_epochs", type=int, default=2)
+    parser.add_argument("--warmup_factor", type=float, default=0.1)
+    parser.add_argument("--warmup_method", type=str, default="linear")
+    parser.add_argument("--milestones", type=int, nargs="+", default=(20, 50))
+    parser.add_argument("--gamma", type=float, default=0.1)
+    parser.add_argument("--target_lr", type=float, default=0.0)
+    parser.add_argument("--power", type=float, default=0.9)
+
+    return parser.parse_args()
+
+
+class EmbeddingReranker(nn.Module):
+    """Lightweight wrapper exposing `self.gallery_context` for solver/build.py compatibility."""
+
+    def __init__(self, args: argparse.Namespace, input_dim: int) -> None:
+        super().__init__()
+        self.gallery_context = GalleryContext(
+            embed_dim=args.embed_dim,
+            candidate_topk=args.candidate_topk,
+            neighbor_k=args.neighbor_k,
+            memory_layers=args.memory_layers,
+            rerank_alpha=args.rerank_alpha,
+            rerank_temperature=args.rerank_temperature,
+            dropout=args.rerank_dropout,
+            use_rank_embed=not args.disable_rank_embed,
+            rank_embed_dropout=args.rank_embed_dropout,
+            feat_noise=args.rerank_feat_noise,
+            label_smoothing=args.rerank_label_smoothing,
+            input_dim=input_dim,
+        )
+
+    def forward(self, query_feats, cand_feats, base_scores, pos_mask):
+        return self.gallery_context.training_losses_from_candidates(
+            query_features=query_feats,
+            candidate_features=cand_feats,
+            base_scores=base_scores,
+            pos_mask=pos_mask,
+        )
+
+    def rerank_similarity(self, q_feats, g_feats, base_similarity, return_ctx=False):
+        return self.gallery_context.rerank_scores(
+            q_feats, g_feats, base_similarity, return_ctx=return_ctx
+        )
+
+
+def _build_split_inputs(
+    split_dict: Dict[str, torch.Tensor],
+    branch_mode: str,
+    aux_weight: float,
+    device: torch.device,
+    compute_full_sim: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, str]:
+    q_main = split_dict["query_feats"]
+    g_main = split_dict["gallery_feats"]
+    q_pids = split_dict["query_pids"].to(torch.int64)
+    g_pids = split_dict["gallery_pids"].to(torch.int64)
+
+    has_aux = "query_aux" in split_dict and "gallery_aux" in split_dict and aux_weight > 0.0
+    if branch_mode == "concat_proj" and not has_aux:
+        raise ValueError("--branch_mode concat_proj requested, but .pt bundle has no auxiliary branch (or aux_weight <= 0).")
+
+    use_concat = has_aux and branch_mode in ("auto", "concat_proj")
+    effective_mode = "concat_proj" if use_concat else "global_only"
+
+    if use_concat:
+        q_aux = split_dict["query_aux"]
+        g_aux = split_dict["gallery_aux"]
+        w1 = math.sqrt(max(0.0, 1.0 - aux_weight))
+        w2 = math.sqrt(max(0.0, aux_weight))
+
+        q_in = torch.cat([w1 * q_main.float(), w2 * q_aux.float()], dim=-1)
+        q_in = F.normalize(q_in, dim=-1).half()
+
+        g_in = torch.cat([w1 * g_main.float(), w2 * g_aux.float()], dim=-1)
+        g_in = F.normalize(g_in, dim=-1).half()
+    else:
+        q_in = q_main
+        g_in = g_main
+
+    base_similarity = None
+    if compute_full_sim:
+        num_q, num_g = q_main.shape[0], g_main.shape[0]
+        use_cpu = (num_q * num_g) > 50_000_000 or device.type == "cpu"
+        sim_device = torch.device("cpu") if use_cpu else device
+        base_similarity = torch.empty((num_q, num_g), dtype=torch.float32, device=sim_device)
+
+        g_main_dev = g_main.to(device=device, dtype=torch.float32)
+        g_aux_dev = (
+            split_dict["gallery_aux"].to(device=device, dtype=torch.float32)
+            if has_aux
+            else None
+        )
+        for start in range(0, num_q, 1024):
+            end = min(start + 1024, num_q)
+            sim_chunk = q_main[start:end].to(device=device, dtype=torch.float32) @ g_main_dev.t()
+            if has_aux and g_aux_dev is not None:
+                sim_aux = (
+                    split_dict["query_aux"][start:end].to(device=device, dtype=torch.float32)
+                    @ g_aux_dev.t()
+                )
+                sim_chunk = (1.0 - aux_weight) * sim_chunk + aux_weight * sim_aux
+            base_similarity[start:end] = sim_chunk.to(device=sim_device)
+
+    return q_in, g_in, q_pids, g_pids, base_similarity, effective_mode
+
+
+@torch.no_grad()
+def prepare_train_cache(
+    train_split: Dict[str, torch.Tensor],
+    branch_mode: str,
+    aux_weight: float,
+    candidate_topk: int,
+    device: torch.device,
+    logger: logging.Logger,
+) -> Dict[str, torch.Tensor]:
+    q_in, g_in, q_pids, g_pids, _, effective_mode = _build_split_inputs(
+        train_split, branch_mode, aux_weight, device, compute_full_sim=False
+    )
+
+    q_main = train_split["query_feats"]
+    g_main = train_split["gallery_feats"]
+    has_aux = "query_aux" in train_split and "gallery_aux" in train_split and aux_weight > 0.0
+
+    num_imgs = g_main.shape[0]
+    num_queries = q_main.shape[0]
+    k = min(candidate_topk, num_imgs)
+
+    g_main_dev = g_main.to(device=device, dtype=torch.float32)
+    g_aux_dev = (
+        train_split["gallery_aux"].to(device=device, dtype=torch.float32)
+        if has_aux
+        else None
+    )
+    g_pids_dev = g_pids.to(device=device)
+    q_pids_dev = q_pids.to(device=device)
+
+    active_q_chunks, idx_chunks, base_chunks, pos_chunks = [], [], [], []
+    r1_hits = r5_hits = rk_hits = 0
+
+    for start in range(0, num_queries, 512):
+        end = min(start + 512, num_queries)
+        sim = q_main[start:end].to(device=device, dtype=torch.float32) @ g_main_dev.t()
+        if has_aux and g_aux_dev is not None:
+            sim_aux = (
+                train_split["query_aux"][start:end].to(device=device, dtype=torch.float32)
+                @ g_aux_dev.t()
+            )
+            sim = (1.0 - aux_weight) * sim + aux_weight * sim_aux
+
+        vals, idx = sim.topk(k, dim=1, largest=True, sorted=True)
+        pos = g_pids_dev[idx] == q_pids_dev[start:end].unsqueeze(1)
+
+        r1_hits += int(pos[:, :1].any(dim=1).sum().item())
+        r5_hits += int(pos[:, : min(5, k)].any(dim=1).sum().item())
+        rk_hits += int(pos.any(dim=1).sum().item())
+
+        pos_counts = pos.sum(dim=1)
+        active = (pos_counts > 0) & (pos_counts < k)
+        if active.any():
+            active_idx = torch.nonzero(active, as_tuple=False).squeeze(1).cpu()
+            active_q_chunks.append(q_in[start:end][active_idx])
+            idx_chunks.append(idx[active].cpu())
+            base_chunks.append(vals[active].float().cpu())
+            pos_chunks.append(pos[active].float().cpu())
+
+    del g_main_dev, g_aux_dev
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if not active_q_chunks:
+        raise RuntimeError(
+            "No active training queries found with both positive and negative candidates in top-K."
+        )
+
+    active_q = torch.cat(active_q_chunks, dim=0)
+    topk_indices = torch.cat(idx_chunks, dim=0)
+    topk_base = torch.cat(base_chunks, dim=0)
+    topk_pos = torch.cat(pos_chunks, dim=0)
+
+    r1 = 100.0 * r1_hits / max(1, num_queries)
+    rk = 100.0 * rk_hits / max(1, num_queries)
+    msg = (
+        f"Pre-extracted {num_imgs} train images, {active_q.shape[0]}/{num_queries} active queries "
+        f"(K={k}, mode={effective_mode}, feat_dim={g_in.shape[1]}) | train base R@1={r1:.2f}%"
+    )
+    if k >= 5:
+        r5 = 100.0 * r5_hits / max(1, num_queries)
+        msg += f" R@5={r5:.2f}%"
+    msg += f" R@{k}={rk:.2f}%"
+    logger.info(msg)
+
+    # Keep large high-dimensional gallery tensors in fp16 / CPU if oversized to avoid VRAM OOM on T4
+    keep_on_gpu = device.type == "cuda" and (g_in.numel() <= 60_000_000)
+    feat_device = device if keep_on_gpu else torch.device("cpu")
+
+    return {
+        "gallery_feats": g_in.to(device=feat_device),
+        "query_feats": active_q.to(device=feat_device),
+        "topk_indices": topk_indices.to(device=feat_device),
+        "topk_base": topk_base.to(device=device),
+        "topk_pos": topk_pos.to(device=device),
+    }
+
+
+class EmbeddingEvaluator:
+    def __init__(
+        self,
+        test_split: Dict[str, torch.Tensor],
+        branch_mode: str,
+        aux_weight: float,
+        device: torch.device,
+    ) -> None:
+        self.logger = logging.getLogger("IRRA.eval")
+        q_in, g_in, q_pids, g_pids, base_sim, _ = _build_split_inputs(
+            test_split, branch_mode, aux_weight, device, compute_full_sim=True
+        )
+        # Keep test feature tensors in fp16 on GPU if compact enough, else CPU
+        keep_feats_gpu = device.type == "cuda" and (g_in.numel() + q_in.numel() <= 60_000_000)
+        feat_dev = device if keep_feats_gpu else torch.device("cpu")
+        self.q_feats = q_in.to(device=feat_dev)
+        self.g_feats = g_in.to(device=feat_dev)
+        self.q_pids = q_pids
+        self.g_pids = g_pids
+        self.base_similarity = base_sim
+        self._cached_base_row = None
+
+    def eval(self, model: EmbeddingReranker) -> Dict[str, Tuple[float, float]]:
+        model.eval()
+        table = PrettyTable(["task", "R1", "R5", "R10", "mAP", "mINP"])
+        results: Dict[str, Tuple[float, float]] = {}
+
+        def add_row(label: str, scores: torch.Tensor) -> Tuple[float, float]:
+            cmc, mean_ap, mean_inp, _ = rank(
+                similarity=scores,
+                q_pids=self.q_pids,
+                g_pids=self.g_pids,
+                max_rank=10,
+                get_mAP=True,
+            )
+            r1 = float(cmc[0].item())
+            r5 = float(cmc[4].item())
+            r10 = float(cmc[9].item())
+            m_ap = float(mean_ap.item())
+            m_inp = float(mean_inp.item())
+            table.add_row([label, r1, r5, r10, m_ap, m_inp])
+            return r1, m_ap
+
+        if self._cached_base_row is None:
+            cmc, mean_ap, mean_inp, _ = rank(
+                similarity=self.base_similarity,
+                q_pids=self.q_pids,
+                g_pids=self.g_pids,
+                max_rank=10,
+                get_mAP=True,
+            )
+            self._cached_base_row = (
+                float(cmc[0].item()),
+                float(cmc[4].item()),
+                float(cmc[9].item()),
+                float(mean_ap.item()),
+                float(mean_inp.item()),
+            )
+        b_r1, b_r5, b_r10, b_map, b_minp = self._cached_base_row
+        table.add_row(["t2i-base", b_r1, b_r5, b_r10, b_map, b_minp])
+        results["t2i-base"] = (b_r1, b_map)
+
+        alpha_val = float(model.gallery_context.rerank_alpha.detach().cpu())
+        if alpha_val > 0.0:
+            gal_scores, ctx_scores = model.rerank_similarity(
+                self.q_feats, self.g_feats, self.base_similarity, return_ctx=True
+            )
+            results["t2i-gallery"] = add_row("t2i-gallery", gal_scores)
+            del gal_scores
+            results["t2i-ctx"] = add_row("t2i-ctx", ctx_scores)
+            del ctx_scores
+        else:
+            gal_scores = model.rerank_similarity(
+                self.q_feats, self.g_feats, self.base_similarity, return_ctx=False
+            )
+            results["t2i-gallery"] = add_row("t2i-gallery", gal_scores)
+            del gal_scores
+
+        for col in ("R1", "R5", "R10", "mAP", "mINP"):
+            table.custom_format[col] = lambda f, v: f"{v:.3f}"
+        self.logger.info("\n" + str(table))
+        return results
+
+
+def main() -> None:
+    args = get_args()
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    try:
+        bundle = torch.load(args.embeddings_file, map_location="cpu", weights_only=False)
+    except TypeError:
+        bundle = torch.load(args.embeddings_file, map_location="cpu")
+
+    baseline = bundle.get("baseline", "unknown")
+    dataset_name = bundle.get("dataset_name", "unknown")
+    stored_aux_weight = float(bundle.get("aux_weight", 0.0))
+    aux_weight = stored_aux_weight if args.aux_weight is None else float(args.aux_weight)
+
+    cur_time = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    args.output_dir = op.join(args.output_dir, f"{baseline}_{dataset_name}", f"{cur_time}_{args.name}")
+    logger = setup_logger("IRRA", save_dir=args.output_dir, if_train=True, distributed_rank=0)
+
+    class EpochConsoleFilter(logging.Filter):
+        def filter(self, record):
+            message = record.getMessage()
+            if record.name == "IRRA.train":
+                return (
+                    message.startswith("Epoch ")
+                    or message.startswith("Pre-extracted ")
+                    or message.startswith("GalleryContext ")
+                    or message.startswith("Best summary ")
+                )
+            if record.name == "IRRA.eval":
+                return "task" in message and "R1" in message and "mAP" in message
+            return False
+
+    for handler in logger.handlers:
+        if isinstance(handler, logging.StreamHandler) and not isinstance(handler, logging.FileHandler):
+            handler.addFilter(EpochConsoleFilter())
+
+    save_train_configs(args.output_dir, args)
+
+    train_logger = logging.getLogger("IRRA.train")
+    train_cache = prepare_train_cache(
+        bundle["train"],
+        args.branch_mode,
+        aux_weight,
+        args.candidate_topk,
+        device,
+        train_logger,
+    )
+    evaluator = EmbeddingEvaluator(bundle["test"], args.branch_mode, aux_weight, device)
+
+    input_dim = int(train_cache["gallery_feats"].shape[1])
+    model = EmbeddingReranker(args, input_dim=input_dim).to(device)
+    total_params = sum(p.numel() for p in model.gallery_context.parameters() if p.requires_grad)
+    in_proj_params = (
+        sum(p.numel() for p in model.gallery_context.in_proj.parameters())
+        if model.gallery_context.in_proj is not None
+        else 0
+    )
+    train_logger.info(
+        f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
+        f"input_dim={input_dim}, embed_dim={args.embed_dim}) | "
+        f"baseline={baseline} dataset={dataset_name} aux_weight={aux_weight:.2f}"
+    )
+
+    optimizer = build_optimizer(args, model)
+    scheduler = build_lr_scheduler(args, optimizer)
+    checkpointer = Checkpointer(model, optimizer, scheduler, args.output_dir, save_to_disk=True)
+
+    gallery_feats = train_cache["gallery_feats"]
+    query_feats = train_cache["query_feats"]
+    topk_indices = train_cache["topk_indices"]
+    topk_base = train_cache["topk_base"]
+    topk_pos = train_cache["topk_pos"]
+    num_active = query_feats.shape[0]
+    gallery_params = [p for p in model.parameters() if p.requires_grad]
+
+    meters = {
+        "gallery_rank_loss": AverageMeter(),
+        "gallery_ctx_acc": AverageMeter(),
+        "gallery_candidate_count": AverageMeter(),
+    }
+    tb_writer = SummaryWriter(log_dir=args.output_dir)
+
+    best_gal_r1 = -1.0
+    best_gal_r1_ep = 0
+    best_gal_map = -1.0
+    best_gal_map_ep = 0
+    best_ctx_r1 = -1.0
+    best_ctx_map = -1.0
+
+    for epoch in range(1, args.num_epoch + 1):
+        for meter in meters.values():
+            meter.reset()
+        model.train()
+
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(epoch * 10007 + 42)
+        perm = torch.randperm(num_active, generator=gen).to(device=query_feats.device)
+
+        for start in range(0, perm.numel(), args.batch_size):
+            idx = perm[start : start + args.batch_size]
+            q_batch = query_feats[idx].to(device=device, dtype=torch.float32)
+            c_idx = topk_indices[idx].to(device=gallery_feats.device)
+            c_batch = gallery_feats[c_idx].to(device=device, dtype=torch.float32)
+            base_batch = topk_base[idx].to(device=device)
+            pos_batch = topk_pos[idx].to(device=device)
+
+            ret = model(q_batch, c_batch, base_batch, pos_batch)
+            total_loss = ret["rank"] * args.gallery_loss_weight
+
+            bs = idx.numel()
+            meters["gallery_rank_loss"].update(meter_scalar(total_loss), bs)
+            meters["gallery_ctx_acc"].update(meter_scalar(ret["ctx_acc"]), bs)
+            meters["gallery_candidate_count"].update(meter_scalar(ret["candidate_count"]), bs)
+
+            optimizer.zero_grad()
+            total_loss.backward()
+            torch.nn.utils.clip_grad_norm_(gallery_params, max_norm=1.0)
+            optimizer.step()
+
+        tb_writer.add_scalar("lr", scheduler.get_lr()[0], epoch)
+        learned_alpha = meter_scalar(model.gallery_context.rerank_alpha)
+        tb_writer.add_scalar("rerank_alpha", learned_alpha, epoch)
+        for k, v in meters.items():
+            if v.count > 0:
+                tb_writer.add_scalar(k, v.avg, epoch)
+
+        scheduler.step()
+
+        if epoch >= args.eval_after_epoch and epoch % args.eval_period == 0:
+            eval_res = evaluator.eval(model)
+            gal_r1, gal_map = eval_res["t2i-gallery"]
+            if gal_r1 > best_gal_r1:
+                best_gal_r1 = gal_r1
+                best_gal_r1_ep = epoch
+                checkpointer.save("best", num_epoch=args.num_epoch, epoch=epoch)
+            if gal_map > best_gal_map:
+                best_gal_map = gal_map
+                best_gal_map_ep = epoch
+            if "t2i-ctx" in eval_res:
+                ctx_r1, ctx_map = eval_res["t2i-ctx"]
+                best_ctx_r1 = max(best_ctx_r1, ctx_r1)
+                best_ctx_map = max(best_ctx_map, ctx_map)
+
+        parts = [
+            f"Epoch {epoch}/{args.num_epoch}",
+            f"gallery_rank_loss={meters['gallery_rank_loss'].avg:.4f}",
+            f"gallery_ctx_acc={meters['gallery_ctx_acc'].avg:.4f}",
+            f"gallery_candidate_count={meters['gallery_candidate_count'].avg:.4f}",
+            f"rerank_alpha={learned_alpha:.4f}",
+        ]
+        train_logger.info(" | ".join(parts))
+
+    summary = (
+        f"Best summary ({baseline} on {dataset_name}) | "
+        f"gal Best R@1={best_gal_r1:.3f} (ep {best_gal_r1_ep}) | "
+        f"gal Best mAP={best_gal_map:.3f} (ep {best_gal_map_ep})"
+    )
+    if best_ctx_r1 >= 0.0:
+        summary += f" | ctx Best R@1={best_ctx_r1:.3f} | ctx Best mAP={best_ctx_map:.3f}"
+    train_logger.info(summary)
+
+
+if __name__ == "__main__":
+    main()
