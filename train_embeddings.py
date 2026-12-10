@@ -570,11 +570,13 @@ def main() -> None:
 
     baseline = bundle.get("baseline", "unknown")
     dataset_name = bundle.get("dataset_name", "unknown")
+    source_dataset = bundle.get("source_dataset", dataset_name)
+    ds_tag = dataset_name if source_dataset == dataset_name else f"{source_dataset}_to_{dataset_name}"
     stored_aux_weight = float(bundle.get("aux_weight", 0.0))
     aux_weight = stored_aux_weight if args.aux_weight is None else float(args.aux_weight)
 
     cur_time = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-    args.output_dir = op.join(args.output_dir, f"{baseline}_{dataset_name}", f"{cur_time}_{args.name}")
+    args.output_dir = op.join(args.output_dir, f"{baseline}_{ds_tag}", f"{cur_time}_{args.name}")
     logger = setup_logger("IRRA", save_dir=args.output_dir, if_train=True, distributed_rank=0)
 
     class EpochConsoleFilter(logging.Filter):
@@ -603,13 +605,14 @@ def main() -> None:
     save_train_configs(args.output_dir, args)
 
     train_logger = logging.getLogger("IRRA.train")
-    num_train_imgs = int(bundle["train"]["gallery_feats"].shape[0])
+    has_train_split = bundle.get("train") is not None
     num_test_imgs = int(bundle["test"]["gallery_feats"].shape[0])
-    train_topk = resolve_topk(args.candidate_topk, num_train_imgs)
-    eval_topk = (
-        resolve_topk(args.eval_candidate_topk, num_test_imgs)
-        if args.eval_candidate_topk is not None
-        else min(train_topk, num_test_imgs)
+    if not args.eval_only and not has_train_split:
+        raise ValueError(
+            "Embedding bundle was exported with --test_only (no train split). Run with --eval_only."
+        )
+    num_train_imgs = (
+        int(bundle["train"]["gallery_feats"].shape[0]) if has_train_split else num_test_imgs
     )
     alphas = (
         build_alpha_grid(args.alpha_min, args.alpha_max, args.alpha_step)
@@ -633,6 +636,17 @@ def main() -> None:
         if "gallery_context.in_proj.weight" not in state_dict and eval_branch_mode == "auto":
             eval_branch_mode = "global_only"
 
+        if "gallery_context.rank_embed.weight" in state_dict:
+            model_topk = int(state_dict["gallery_context.rank_embed.weight"].shape[0]) - 1
+        else:
+            model_topk = resolve_topk(args.candidate_topk, num_test_imgs)
+
+        eval_topk = (
+            resolve_topk(args.eval_candidate_topk, num_test_imgs)
+            if args.eval_candidate_topk is not None
+            else min(model_topk, num_test_imgs)
+        )
+
         evaluator = EmbeddingEvaluator(
             bundle["test"], eval_branch_mode, aux_weight, device, eval_topk=eval_topk
         )
@@ -643,16 +657,12 @@ def main() -> None:
         ckpt_args.disable_transformer = not any(
             k.startswith("gallery_context.memory_encoder.") for k in state_dict
         )
-        if "gallery_context.rank_embed.weight" in state_dict:
-            model_topk = int(state_dict["gallery_context.rank_embed.weight"].shape[0]) - 1
-        else:
-            model_topk = train_topk
 
         input_dim = int(evaluator.g_feats.shape[1])
         model = EmbeddingReranker(ckpt_args, input_dim=input_dim, candidate_topk=model_topk).to(device)
         model.load_state_dict(state_dict, strict=True)
         train_logger.info(
-            f"Alpha sweep eval-only loaded {args.ckpt} | baseline={baseline} dataset={dataset_name} "
+            f"Alpha sweep eval-only loaded {args.ckpt} | baseline={baseline} dataset={ds_tag} "
             f"model_K={model_topk} eval_K={eval_topk}"
         )
         evaluator.eval(model)
@@ -661,11 +671,18 @@ def main() -> None:
             best_r1_row = max(sweep_rows, key=lambda r: r["R1"])
             best_map_row = max(sweep_rows, key=lambda r: r["mAP"])
             train_logger.info(
-                f"Alpha sweep best ({baseline} on {dataset_name}) | "
+                f"Alpha sweep best ({baseline} on {ds_tag}) | "
                 f"best R@1={best_r1_row['R1']:.3f} (alpha={best_r1_row['alpha']:.2f}, dR1={best_r1_row['dR1']:+.3f}) | "
                 f"best mAP={best_map_row['mAP']:.3f} (alpha={best_map_row['alpha']:.2f}, dmAP={best_map_row['dmAP']:+.3f})"
             )
         return
+
+    train_topk = resolve_topk(args.candidate_topk, num_train_imgs)
+    eval_topk = (
+        resolve_topk(args.eval_candidate_topk, num_test_imgs)
+        if args.eval_candidate_topk is not None
+        else min(train_topk, num_test_imgs)
+    )
 
     if train_topk > 1000 and not args.disable_transformer and args.memory_layers > 0:
         approx_gb_1q = 8 * 4 * ((train_topk + 1) ** 2) / 1e9
@@ -710,7 +727,7 @@ def main() -> None:
         f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
         f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}, "
         f"train_K={train_topk}, eval_K={eval_topk}, grad_accum={args.grad_accum_steps}) | "
-        f"baseline={baseline} dataset={dataset_name} aux_weight={aux_weight:.2f}"
+        f"baseline={baseline} dataset={ds_tag} aux_weight={aux_weight:.2f}"
     )
 
     optimizer = build_optimizer(args, model)
@@ -833,7 +850,7 @@ def main() -> None:
         train_logger.info(" | ".join(parts))
 
     summary = (
-        f"Best summary ({baseline} on {dataset_name}) | "
+        f"Best summary ({baseline} on {ds_tag}) | "
         f"gal Best R@1={best_gal_r1:.3f} (ep {best_gal_r1_ep}) | "
         f"gal Best mAP={best_gal_map:.3f} (ep {best_gal_map_ep})"
     )
@@ -871,7 +888,7 @@ def main() -> None:
         best_r1_row = max(sweep_rows, key=lambda r: r["R1"])
         best_map_row = max(sweep_rows, key=lambda r: r["mAP"])
         train_logger.info(
-            f"Alpha sweep best ({baseline} on {dataset_name}) | "
+            f"Alpha sweep best ({baseline} on {ds_tag}) | "
             f"best R@1={best_r1_row['R1']:.3f} (alpha={best_r1_row['alpha']:.2f}, dR1={best_r1_row['dR1']:+.3f}) | "
             f"best mAP={best_map_row['mAP']:.3f} (alpha={best_map_row['alpha']:.2f}, dmAP={best_map_row['dmAP']:+.3f})"
         )

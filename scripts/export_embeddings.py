@@ -73,6 +73,17 @@ def parse_args() -> argparse.Namespace:
         help="Optional configs.yaml path (auto-detected next to checkpoint if omitted).",
     )
     parser.add_argument("--val_dataset", default="test", choices=["test", "val"])
+    parser.add_argument(
+        "--test_only",
+        action="store_true",
+        help="Only extract test/val split and skip train split (for zero-shot cross-domain Mode 4A).",
+    )
+    parser.add_argument(
+        "--source_dataset",
+        type=str,
+        default="",
+        help="Optional source dataset name where --ckpt was trained (metadata for cross-domain tracking).",
+    )
     parser.add_argument("--pretrain_choice", default="ViT-B/16")
     parser.add_argument("--img_size", type=int, nargs=2, default=[384, 128])
     parser.add_argument("--stride_size", type=int, default=16)
@@ -533,10 +544,14 @@ def main() -> None:
     )
 
     has_aux = len(branch_names) > 1
-    print(f"Extracting train embeddings ({len(train_g_paths)} images, {len(train_q_caps)} queries)...")
-    train_data = extract_split_embeddings(
-        model, args.baseline, train_img_loader, train_txt_loader, device, has_aux
-    )
+    if args.test_only:
+        print("Skipping train split (--test_only)")
+        train_data = None
+    else:
+        print(f"Extracting train embeddings ({len(train_g_paths)} images, {len(train_q_caps)} queries)...")
+        train_data = extract_split_embeddings(
+            model, args.baseline, train_img_loader, train_txt_loader, device, has_aux
+        )
     print(
         f"Extracting {args.val_dataset} embeddings "
         f"({len(test_ds['img_paths'])} images, {len(test_ds['captions'])} queries)..."
@@ -545,7 +560,13 @@ def main() -> None:
         model, args.baseline, test_img_loader, test_txt_loader, device, has_aux
     )
 
-    print(f"Sanity-check retrieval metrics on {args.val_dataset} ({args.baseline} on {args.dataset_name}):")
+    source_dataset = args.source_dataset or args.dataset_name
+    ds_label = (
+        args.dataset_name
+        if source_dataset == args.dataset_name
+        else f"{source_dataset} -> {args.dataset_name}"
+    )
+    print(f"Sanity-check retrieval metrics on {args.val_dataset} ({args.baseline}, {ds_label}):")
     test_metrics = evaluate_exported_split(test_data, branch_names, aux_weight, device)
 
     out_path = Path(args.out)
@@ -553,6 +574,7 @@ def main() -> None:
     bundle = {
         "schema_version": 1,
         "baseline": args.baseline,
+        "source_dataset": source_dataset,
         "dataset_name": args.dataset_name,
         "val_dataset": args.val_dataset,
         "ckpt_path": op.abspath(ckpt_path),
