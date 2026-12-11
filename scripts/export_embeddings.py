@@ -15,6 +15,7 @@ import os
 import os.path as op
 import re
 import sys
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Tuple
@@ -60,7 +61,11 @@ def parse_args() -> argparse.Namespace:
         choices=["CUHK-PEDES", "ICFG-PEDES", "RSTPReid"],
     )
     parser.add_argument("--root_dir", required=True, help="Root directory containing datasets.")
-    parser.add_argument("--ckpt", required=True, help="Checkpoint file (.pth) or directory containing best.pth.")
+    parser.add_argument(
+        "--ckpt",
+        required=True,
+        help="Local checkpoint file/dir or HuggingFace model URL (e.g. https://huggingface.co/GenAI4ELab/itself-rstp).",
+    )
     parser.add_argument("--out", required=True, help="Output .pt file path.")
     parser.add_argument(
         "--tbps_repo",
@@ -107,7 +112,49 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _parse_hf_spec(ckpt_arg: str) -> Tuple[str, str, str] | None:
+    text = ckpt_arg.strip()
+    m_url = re.match(
+        r"^https?://huggingface\.co/([^/]+/[^/]+?)(?:/(?:resolve|blob)/([^/]+)/(.+?))?/?$",
+        text,
+    )
+    if m_url:
+        repo_id = m_url.group(1)
+        revision = m_url.group(2) or "main"
+        filename = m_url.group(3) or "best.pth"
+        return repo_id, filename, revision
+
+    m_hf = re.match(r"^hf://([^/]+/[^/]+?)(?:/(.+?))?/?$", text)
+    if m_hf:
+        repo_id = m_hf.group(1)
+        filename = m_hf.group(2) or "best.pth"
+        return repo_id, filename, "main"
+
+    return None
+
+
+def _download_from_hf(repo_id: str, filename: str, revision: str = "main") -> str:
+    print(f"Downloading checkpoint from HuggingFace: {repo_id}/{filename} (rev={revision})")
+    try:
+        from huggingface_hub import hf_hub_download
+
+        return hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
+    except ImportError:
+        cache_path = Path.home() / ".cache" / "irra_hf_ckpts" / repo_id / revision / filename
+        if cache_path.is_file() and cache_path.stat().st_size > 0:
+            return str(cache_path)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
+        urllib.request.urlretrieve(url, cache_path)
+        return str(cache_path)
+
+
 def resolve_ckpt_path(ckpt_arg: str) -> str:
+    hf_spec = _parse_hf_spec(ckpt_arg)
+    if hf_spec is not None:
+        repo_id, filename, revision = hf_spec
+        return _download_from_hf(repo_id, filename, revision)
+
     if op.isfile(ckpt_arg):
         return ckpt_arg
     if op.isdir(ckpt_arg):
@@ -577,7 +624,7 @@ def main() -> None:
         "source_dataset": source_dataset,
         "dataset_name": args.dataset_name,
         "val_dataset": args.val_dataset,
-        "ckpt_path": op.abspath(ckpt_path),
+        "ckpt_path": args.ckpt if _parse_hf_spec(args.ckpt) else op.abspath(ckpt_path),
         "branch_names": branch_names,
         "aux_weight": aux_weight,
         "train": train_data,

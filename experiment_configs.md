@@ -48,13 +48,13 @@ Gắn các Kaggle Dataset / Model vào Notebook:
 - CLIP-ITC: `hoanggv/clip-irra-rstp`, `hoanggv/clip-irra-icfg`, `hoanggv/clip-irra-cuhk`
 - RDE: `hoanggv/tbps-rde-checkpoints`
 - DM-Adapter: `hoanggv/tbps-dm-adapter-checkpoints`
-- ITSELF: *(gắn khi bạn upload xong)*
+- ITSELF: tự động tải từ HuggingFace (`GenAI4ELab/itself-rstp`, `GenAI4ELab/itself-cuhk`, `GenAI4ELab/itself-icfg`) — không cần gắn trên Kaggle
 
 ```python
 !git clone --depth 1 -b main https://github.com/lqb464/irra-gallery.git /kaggle/working/irra-gallery
 !git clone --depth 1 https://github.com/HoangVo-Prog/tbps-reranker.git /kaggle/working/tbps-reranker
 %cd /kaggle/working/irra-gallery
-!pip install -q ftfy regex prettytable easydict yacs pyyaml
+!pip install -q ftfy regex prettytable easydict yacs pyyaml huggingface_hub
 ```
 
 Kiểm tra đường dẫn file `.pth` thực tế trong `/kaggle/input`:
@@ -101,11 +101,11 @@ mkdir -p "$EMB_DIR"
 !python scripts/export_embeddings.py --baseline dm-adapter --tbps_repo "$TBPS_REPO" --dataset_name ICFG-PEDES --root_dir "$DATA_ROOT" --ckpt <PATH_TO_DM_ICFG_CKPT> --out "$EMB_DIR/dm_adapter_icfgpedes.pt"
 ```
 
-#### ITSELF (tự nhận diện `only_global` 512-d hoặc `global+grab` 512+4096-d từ checkpoint)
+#### ITSELF (tự động tải `best.pth` từ HuggingFace và tự nhận diện `only_global` / `global+grab`)
 ```bash
-!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name RSTPReid   --root_dir "$DATA_ROOT" --ckpt <PATH_TO_ITSELF_RSTP_CKPT> --out "$EMB_DIR/itself_rstpreid.pt"
-!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name CUHK-PEDES --root_dir "$DATA_ROOT" --ckpt <PATH_TO_ITSELF_CUHK_CKPT> --out "$EMB_DIR/itself_cuhkpedes.pt"
-!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name ICFG-PEDES --root_dir "$DATA_ROOT" --ckpt <PATH_TO_ITSELF_ICFG_CKPT> --out "$EMB_DIR/itself_icfgpedes.pt"
+!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name RSTPReid   --root_dir "$DATA_ROOT" --ckpt https://huggingface.co/GenAI4ELab/itself-rstp --out "$EMB_DIR/itself_rstpreid.pt"
+!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name CUHK-PEDES --root_dir "$DATA_ROOT" --ckpt https://huggingface.co/GenAI4ELab/itself-cuhk --out "$EMB_DIR/itself_cuhkpedes.pt"
+!python scripts/export_embeddings.py --baseline itself --tbps_repo "$TBPS_REPO" --dataset_name ICFG-PEDES --root_dir "$DATA_ROOT" --ckpt https://huggingface.co/GenAI4ELab/itself-icfg --out "$EMB_DIR/itself_icfgpedes.pt"
 ```
 
 ### 0.2. Chốt `BEST_LR` cho `batch_size=256, 20 epoch` (trên `IRRA + RSTPReid`) + Kiểm chứng `RDE`
