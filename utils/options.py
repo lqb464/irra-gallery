@@ -37,7 +37,9 @@ def get_args():
                         help="number of image neighbours to expand each seed (0 = disabled)")
     parser.add_argument("--memory_layers", type=int, default=1)
     parser.add_argument("--rerank_alpha", type=str, default="train",
-                        help="blend factor: 'train' (learnable, init 0.5) or fixed float in [0, 1]")
+                        help="blend factor: 'train'/'adaptive' (query-adaptive gate), 'scalar' (single learned logit), or fixed float in [0, 1]")
+    parser.add_argument("--alpha_cal_weight", type=float, default=0.1,
+                        help="auxiliary baseline-confidence calibration weight for query-adaptive alpha gate")
     parser.add_argument("--gallery_loss_weight", type=float, default=1.0)
     parser.add_argument("--gallery_margin", type=float, default=0.2)
     parser.add_argument("--rerank_temperature", type=float, default=0.07,

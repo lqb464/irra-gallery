@@ -7,10 +7,14 @@ import os.path as op
 def setup_logger(name, save_dir, if_train, distributed_rank=0):
     logger = logging.getLogger(name)
     logger.setLevel(logging.DEBUG)
+    logger.propagate = False
 
     # don't log results for the non-master process
     if distributed_rank > 0:
         return logger
+
+    if logger.handlers:
+        logger.handlers.clear()
 
     ch = logging.StreamHandler(stream=sys.stdout)
     ch.setLevel(logging.DEBUG)

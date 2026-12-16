@@ -96,7 +96,18 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument("--neighbor_k", type=int, default=0)
     parser.add_argument("--memory_layers", type=int, default=1)
-    parser.add_argument("--rerank_alpha", type=str, default="0.2")
+    parser.add_argument(
+        "--rerank_alpha",
+        type=str,
+        default="0.2",
+        help="Blend factor: 'train'/'adaptive' (query-adaptive gate), 'scalar' (single learned logit), or fixed float in [0, 1].",
+    )
+    parser.add_argument(
+        "--alpha_cal_weight",
+        type=float,
+        default=0.1,
+        help="Auxiliary baseline-confidence calibration weight for query-adaptive alpha gate.",
+    )
     parser.add_argument(
         "--alpha_sweep",
         action="store_true",
@@ -200,6 +211,7 @@ class EmbeddingReranker(nn.Module):
             input_dim=input_dim,
             use_type_embed=not args.disable_type_embed,
             use_transformer=(not args.disable_transformer and args.memory_layers > 0),
+            alpha_cal_weight=args.alpha_cal_weight,
         )
 
     def forward(self, query_feats, cand_feats, base_scores, pos_mask):
@@ -389,8 +401,9 @@ class EmbeddingEvaluator:
         aux_weight: float,
         device: torch.device,
         eval_topk: int | None = None,
+        logger_name: str = "RERANKER.eval",
     ) -> None:
-        self.logger = logging.getLogger("IRRA.eval")
+        self.logger = logging.getLogger(logger_name)
         self.device = device
         self.eval_topk = eval_topk
         self.last_rerank_ms_per_q = 0.0
@@ -447,11 +460,12 @@ class EmbeddingEvaluator:
         table.add_row(["t2i-base", b_r1, b_r5, b_r10, b_map, b_minp])
         results["t2i-base"] = (b_r1, b_map)
 
+        alpha_mode = model.gallery_context.alpha_mode
         alpha_val = float(model.gallery_context.rerank_alpha.detach().cpu())
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        if alpha_val > 0.0:
+        if alpha_mode == "adaptive" or alpha_val > 0.0:
             gal_scores, ctx_scores = model.rerank_similarity(
                 self.q_feats,
                 self.g_feats,
@@ -462,7 +476,8 @@ class EmbeddingEvaluator:
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
             self.last_rerank_ms_per_q = (time.perf_counter() - t0) * 1000.0 / max(1, len(self.q_pids))
-            results["t2i-gallery"] = add_row("t2i-gallery", gal_scores)
+            gal_label = "t2i-gallery"
+            results["t2i-gallery"] = add_row(gal_label, gal_scores)
             del gal_scores
             results["t2i-ctx"] = add_row("t2i-ctx", ctx_scores)
             del ctx_scores
@@ -577,12 +592,15 @@ def main() -> None:
 
     cur_time = time.strftime("%Y%m%d_%H%M%S", time.localtime())
     args.output_dir = op.join(args.output_dir, f"{baseline}_{ds_tag}", f"{cur_time}_{args.name}")
-    logger = setup_logger("IRRA", save_dir=args.output_dir, if_train=True, distributed_rank=0)
+    log_prefix = str(baseline).upper()
+    train_logger_name = f"{log_prefix}.train"
+    eval_logger_name = f"{log_prefix}.eval"
+    logger = setup_logger(log_prefix, save_dir=args.output_dir, if_train=True, distributed_rank=0)
 
     class EpochConsoleFilter(logging.Filter):
         def filter(self, record):
             message = record.getMessage()
-            if record.name == "IRRA.train":
+            if record.name == train_logger_name:
                 return (
                     message.startswith("Epoch ")
                     or message.startswith("Pre-extracted ")
@@ -590,7 +608,7 @@ def main() -> None:
                     or message.startswith("Best summary ")
                     or message.startswith("Alpha sweep ")
                 )
-            if record.name == "IRRA.eval":
+            if record.name == eval_logger_name:
                 return (
                     ("task" in message or "alpha" in message)
                     and "R1" in message
@@ -604,7 +622,7 @@ def main() -> None:
 
     save_train_configs(args.output_dir, args)
 
-    train_logger = logging.getLogger("IRRA.train")
+    train_logger = logging.getLogger(train_logger_name)
     has_train_split = bundle.get("train") is not None
     num_test_imgs = int(bundle["test"]["gallery_feats"].shape[0])
     if not args.eval_only and not has_train_split:
@@ -648,7 +666,12 @@ def main() -> None:
         )
 
         evaluator = EmbeddingEvaluator(
-            bundle["test"], eval_branch_mode, aux_weight, device, eval_topk=eval_topk
+            bundle["test"],
+            eval_branch_mode,
+            aux_weight,
+            device,
+            eval_topk=eval_topk,
+            logger_name=eval_logger_name,
         )
 
         ckpt_args = argparse.Namespace(**vars(args))
@@ -657,6 +680,10 @@ def main() -> None:
         ckpt_args.disable_transformer = not any(
             k.startswith("gallery_context.memory_encoder.") for k in state_dict
         )
+        if any(k.startswith("gallery_context.alpha_gate.") for k in state_dict):
+            ckpt_args.rerank_alpha = "adaptive"
+        elif "gallery_context.rerank_alpha_logit" in state_dict:
+            ckpt_args.rerank_alpha = "scalar"
 
         input_dim = int(evaluator.g_feats.shape[1])
         model = EmbeddingReranker(ckpt_args, input_dim=input_dim, candidate_topk=model_topk).to(device)
@@ -701,7 +728,12 @@ def main() -> None:
         train_logger,
     )
     evaluator = EmbeddingEvaluator(
-        bundle["test"], args.branch_mode, aux_weight, device, eval_topk=eval_topk
+        bundle["test"],
+        args.branch_mode,
+        aux_weight,
+        device,
+        eval_topk=eval_topk,
+        logger_name=eval_logger_name,
     )
 
     input_dim = int(train_cache["gallery_feats"].shape[1])
@@ -732,7 +764,9 @@ def main() -> None:
 
     optimizer = build_optimizer(args, model)
     scheduler = build_lr_scheduler(args, optimizer)
-    checkpointer = Checkpointer(model, optimizer, scheduler, args.output_dir, save_to_disk=True)
+    checkpointer = Checkpointer(
+        model, optimizer, scheduler, args.output_dir, save_to_disk=True, logger=train_logger
+    )
 
     gallery_feats = train_cache["gallery_feats"]
     query_feats = train_cache["query_feats"]
@@ -805,8 +839,6 @@ def main() -> None:
             optimizer.step()
 
         tb_writer.add_scalar("lr", scheduler.get_lr()[0], epoch)
-        learned_alpha = meter_scalar(model.gallery_context.rerank_alpha)
-        tb_writer.add_scalar("rerank_alpha", learned_alpha, epoch)
         for k, v in meters.items():
             if v.count > 0:
                 tb_writer.add_scalar(k, v.avg, epoch)
@@ -838,12 +870,21 @@ def main() -> None:
                         st["map"] = row["mAP"]
                         st["map_ep"] = epoch
 
+        learned_alpha = meter_scalar(model.gallery_context.rerank_alpha)
+        alpha_std = model.gallery_context.rerank_alpha_std
+        tb_writer.add_scalar("rerank_alpha", learned_alpha, epoch)
+        if model.gallery_context.alpha_mode == "adaptive":
+            tb_writer.add_scalar("rerank_alpha_std", alpha_std, epoch)
+            alpha_tag = f"rerank_alpha={learned_alpha:.4f}±{alpha_std:.4f}"
+        else:
+            alpha_tag = f"rerank_alpha={learned_alpha:.4f}"
+
         parts = [
             f"Epoch {epoch}/{args.num_epoch}",
             f"gallery_rank_loss={meters['gallery_rank_loss'].avg:.4f}",
             f"gallery_ctx_acc={meters['gallery_ctx_acc'].avg:.4f}",
             f"gallery_candidate_count={meters['gallery_candidate_count'].avg:.4f}",
-            f"rerank_alpha={learned_alpha:.4f}",
+            alpha_tag,
         ]
         if epoch >= args.eval_after_epoch and epoch % args.eval_period == 0:
             parts.append(f"rerank_ms/q={evaluator.last_rerank_ms_per_q:.3f}")

@@ -18,6 +18,7 @@ Given a query embedding (Text EOS) and its top-K candidate image embeddings
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List
 
 import torch
@@ -42,6 +43,7 @@ class GalleryContext(nn.Module):
         input_dim: int | None = None,
         use_type_embed: bool = True,
         use_transformer: bool = True,
+        alpha_cal_weight: float = 0.1,
     ) -> None:
         super().__init__()
         if candidate_topk < 1:
@@ -58,6 +60,8 @@ class GalleryContext(nn.Module):
             raise ValueError("label_smoothing must be in [0, 1)")
         if feat_noise < 0.0:
             raise ValueError("feat_noise must be non-negative")
+        if alpha_cal_weight < 0.0:
+            raise ValueError("alpha_cal_weight must be non-negative")
 
         self.embed_dim = embed_dim
         self.input_dim = embed_dim if input_dim is None else int(input_dim)
@@ -74,6 +78,7 @@ class GalleryContext(nn.Module):
         self.rank_embed_dropout = rank_embed_dropout
         self.feat_noise = feat_noise
         self.label_smoothing = label_smoothing
+        self.alpha_cal_weight = float(alpha_cal_weight)
 
         if self.input_dim != self.embed_dim:
             self.in_proj = nn.Linear(self.input_dim, self.embed_dim)
@@ -88,15 +93,46 @@ class GalleryContext(nn.Module):
         else:
             self.in_proj = None
 
-        if isinstance(rerank_alpha, str) and rerank_alpha.strip().lower() == "train":
-            # Logit initialized at 0.0 -> sigmoid(0.0) = 0.5, learned during training.
+        alpha_spec = rerank_alpha.strip().lower() if isinstance(rerank_alpha, str) else None
+        if alpha_spec in ("train", "adaptive"):
+            self.alpha_mode = "adaptive"
+            self.rerank_alpha_logit = None
+            self.register_buffer("_fixed_rerank_alpha", None)
+            self.register_buffer(
+                "_last_adaptive_alpha_mean",
+                torch.tensor(0.5, dtype=torch.float32),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_last_adaptive_alpha_std",
+                torch.tensor(0.0, dtype=torch.float32),
+                persistent=False,
+            )
+            # Lightweight domain-invariant uncertainty gate predicting α(q) ∈ (0, 1)
+            self.alpha_gate = nn.Sequential(
+                nn.LayerNorm(6),
+                nn.Linear(6, 32),
+                nn.GELU(),
+                nn.Dropout(0.1),
+                nn.Linear(32, 1),
+            )
+            nn.init.zeros_(self.alpha_gate[-1].weight)
+            nn.init.zeros_(self.alpha_gate[-1].bias)
+        elif alpha_spec == "scalar":
+            self.alpha_mode = "scalar"
+            # Legacy single global scalar logit initialized at 0.0 -> sigmoid(0.0) = 0.5
             self.rerank_alpha_logit = nn.Parameter(torch.tensor(0.0))
             self.register_buffer("_fixed_rerank_alpha", None)
+            self.alpha_gate = None
         else:
             alpha_val = float(rerank_alpha)
             if not (0.0 <= alpha_val <= 1.0):
-                raise ValueError("rerank_alpha must be 'train' or a float in [0, 1]")
+                raise ValueError(
+                    "rerank_alpha must be 'train', 'adaptive', 'scalar', or a float in [0, 1]"
+                )
+            self.alpha_mode = "fixed"
             self.rerank_alpha_logit = None
+            self.alpha_gate = None
             self.register_buffer(
                 "_fixed_rerank_alpha", torch.tensor(alpha_val, dtype=torch.float32)
             )
@@ -145,10 +181,70 @@ class GalleryContext(nn.Module):
     def rerank_alpha(self) -> Tensor:
         if self._fixed_rerank_alpha is not None:
             return self._fixed_rerank_alpha
+        if self.alpha_mode == "adaptive":
+            return self._last_adaptive_alpha_mean
         return self.rerank_alpha_logit.sigmoid()
 
+    @property
+    def rerank_alpha_std(self) -> float:
+        if self.alpha_mode == "adaptive":
+            return float(self._last_adaptive_alpha_std.detach().item())
+        return 0.0
+
+    def _extract_alpha_features(self, base: Tensor, ctx: Tensor) -> Tensor:
+        """Compute 6 domain-invariant query uncertainty features from detached [B, K] scores."""
+        gate_param = self.alpha_gate[0].weight
+        b = base.detach().float()
+        c = ctx.detach().float()
+        k = b.shape[1]
+        tau = self.rerank_temperature
+
+        b_sorted = b.sort(dim=-1, descending=True).values
+        c_sorted = c.sort(dim=-1, descending=True).values
+
+        if k >= 2:
+            base_margin = (b_sorted[:, 0] - b_sorted[:, 1]) / tau
+            ctx_margin = (c_sorted[:, 0] - c_sorted[:, 1]) / tau
+            base_z_top1 = (b_sorted[:, 0] - b.mean(dim=-1)) / b.std(dim=-1, unbiased=False).clamp(min=1e-6)
+        else:
+            zeros = torch.zeros(b.shape[0], dtype=torch.float32, device=b.device)
+            base_margin = zeros
+            ctx_margin = zeros
+            base_z_top1 = zeros
+
+        b_probs = F.softmax(b / tau, dim=-1)
+        c_probs = F.softmax(c / tau, dim=-1)
+        denom = math.log(max(2, k))
+        base_entropy = -(b_probs * torch.log(b_probs.clamp(min=1e-8))).sum(dim=-1) / denom
+        ctx_entropy = -(c_probs * torch.log(c_probs.clamp(min=1e-8))).sum(dim=-1) / denom
+        rank_agreement = F.cosine_similarity(b_probs, c_probs, dim=-1)
+
+        feats = torch.stack(
+            [base_margin, base_z_top1, base_entropy, ctx_entropy, ctx_margin, rank_agreement],
+            dim=-1,
+        )
+        return feats.to(device=gate_param.device, dtype=gate_param.dtype)
+
+    def predict_alpha(self, base: Tensor, ctx: Tensor) -> tuple[Tensor, Tensor | None]:
+        """Return blending weight alpha ([B, 1] or scalar) and optional logits."""
+        if self.alpha_mode == "adaptive" and self.alpha_gate is not None:
+            feats = self._extract_alpha_features(base, ctx)
+            logits = self.alpha_gate(feats)
+            alpha = torch.sigmoid(logits)
+            with torch.no_grad():
+                af = alpha.detach().float()
+                self._last_adaptive_alpha_mean.copy_(af.mean().to(self._last_adaptive_alpha_mean.device))
+                self._last_adaptive_alpha_std.copy_(
+                    af.std(unbiased=False).to(self._last_adaptive_alpha_std.device)
+                )
+            return alpha.to(device=base.device, dtype=base.dtype), logits
+        if self.alpha_mode == "scalar" and self.rerank_alpha_logit is not None:
+            return self.rerank_alpha_logit.sigmoid().to(device=base.device, dtype=base.dtype), self.rerank_alpha_logit
+        assert self._fixed_rerank_alpha is not None
+        return self._fixed_rerank_alpha.to(device=base.device, dtype=base.dtype), None
+
     def _blend(self, base: Tensor, ctx: Tensor) -> Tensor:
-        alpha = self.rerank_alpha.to(device=base.device, dtype=base.dtype)
+        alpha, _ = self.predict_alpha(base, ctx)
         return alpha * base + (1.0 - alpha) * ctx
 
     @staticmethod
@@ -262,7 +358,25 @@ class GalleryContext(nn.Module):
     ) -> tuple[Tensor, Tensor]:
         base_aligned = base_scores.to(device=ctx_scores.device, dtype=ctx_scores.dtype)
         ctx_loss, ctx_acc = self._listwise_ce_loss(ctx_scores, pos_mask)
-        if self.rerank_alpha_logit is not None:
+        if self.alpha_mode == "adaptive" and self.alpha_gate is not None:
+            alpha_q, alpha_logit = self.predict_alpha(base_aligned, ctx_scores)
+            assert alpha_logit is not None
+            # Detach ctx_scores so gate training never distorts the Transformer representation.
+            adj_scores = alpha_q * base_aligned + (1.0 - alpha_q) * ctx_scores.detach()
+            adj_loss, _ = self._listwise_ce_loss(adj_scores, pos_mask)
+
+            pos_mask_f = pos_mask.float().to(device=alpha_logit.device)
+            pos_count = pos_mask_f.sum(dim=-1)
+            active = (pos_count > 0) & (pos_count < base_aligned.shape[1])
+            if active.any():
+                top1_base_idx = base_aligned.argmax(dim=-1, keepdim=True).to(device=alpha_logit.device)
+                base_top1_ok = pos_mask_f.gather(1, top1_base_idx)
+                cal_loss = F.binary_cross_entropy_with_logits(alpha_logit[active], base_top1_ok[active])
+            else:
+                cal_loss = alpha_logit.sum() * 0.0
+
+            return ctx_loss + 0.5 * adj_loss + self.alpha_cal_weight * cal_loss, ctx_acc
+        if self.alpha_mode == "scalar" and self.rerank_alpha_logit is not None:
             adj_scores = self._blend(base_aligned, ctx_scores)
             adj_loss, _ = self._listwise_ce_loss(adj_scores, pos_mask)
             return 0.5 * ctx_loss + 0.5 * adj_loss, ctx_acc
@@ -391,6 +505,7 @@ class GalleryContext(nn.Module):
             else:
                 eff_chunk = chunk_size
             num_queries = text_features.shape[0]
+            alpha_chunks: List[Tensor] = []
             for start in range(0, num_queries, eff_chunk):
                 end = min(start + eff_chunk, num_queries)
                 sim_chunk = base_similarity[start:end].to(
@@ -416,7 +531,12 @@ class GalleryContext(nn.Module):
                 ctx_chunk = self._contextual_scores_batch(q_chunk, c_chunk).to(
                     device=target_device, dtype=torch.float32
                 )
-                adj_chunk = self._blend(base_topk, ctx_chunk)
+                if self.alpha_mode == "adaptive":
+                    a_chunk, _ = self.predict_alpha(base_topk, ctx_chunk)
+                    alpha_chunks.append(a_chunk.detach().float().cpu())
+                    adj_chunk = a_chunk * base_topk + (1.0 - a_chunk) * ctx_chunk
+                else:
+                    adj_chunk = self._blend(base_topk, ctx_chunk)
 
                 ids_out = ids_chunk.to(device=final_similarity.device)
                 placed_adj = self._place_reranked_scores(adj_chunk, out_chunk).to(
@@ -429,9 +549,17 @@ class GalleryContext(nn.Module):
                     )
                     ctx_similarity[start:end].scatter_(1, ids_out, placed_ctx)
 
+            if self.alpha_mode == "adaptive" and alpha_chunks:
+                all_a = torch.cat(alpha_chunks, dim=0)
+                self._last_adaptive_alpha_mean.copy_(all_a.mean().to(self._last_adaptive_alpha_mean.device))
+                self._last_adaptive_alpha_std.copy_(
+                    all_a.std(unbiased=False).to(self._last_adaptive_alpha_std.device)
+                )
+
             return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 
         gallery_norm = self._normalize(gallery_features)
+        alpha_rows: List[Tensor] = []
         for row in range(text_features.shape[0]):
             cand_ids = self._get_candidate_ids(
                 base_similarity[row], gallery_norm, gallery_count
@@ -452,7 +580,12 @@ class GalleryContext(nn.Module):
             else:
                 outside_max = None
 
-            adj = self._blend(base, ctx)
+            if self.alpha_mode == "adaptive":
+                a_row, _ = self.predict_alpha(base, ctx)
+                alpha_rows.append(a_row.detach().float().cpu())
+                adj = a_row * base + (1.0 - a_row) * ctx
+            else:
+                adj = self._blend(base, ctx)
             final_similarity[row, cand_ids] = self._place_reranked_scores(
                 adj, outside_max
             ).squeeze(0)
@@ -460,6 +593,13 @@ class GalleryContext(nn.Module):
                 ctx_similarity[row, cand_ids] = self._place_reranked_scores(
                     ctx, outside_max
                 ).squeeze(0)
+
+        if self.alpha_mode == "adaptive" and alpha_rows:
+            all_a = torch.cat(alpha_rows, dim=0)
+            self._last_adaptive_alpha_mean.copy_(all_a.mean().to(self._last_adaptive_alpha_mean.device))
+            self._last_adaptive_alpha_std.copy_(
+                all_a.std(unbiased=False).to(self._last_adaptive_alpha_std.device)
+            )
 
         return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 

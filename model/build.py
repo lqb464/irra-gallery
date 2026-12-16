@@ -38,6 +38,7 @@ class IRRA(nn.Module):
                     not getattr(args, 'disable_transformer', False)
                     and args.memory_layers > 0
                 ),
+                alpha_cal_weight=getattr(args, 'alpha_cal_weight', 0.1),
             )
 
         if 'id' in args.loss_names:
