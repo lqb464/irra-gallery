@@ -79,6 +79,19 @@ def get_args() -> argparse.Namespace:
         default=None,
         help="Optional override for auxiliary branch weight (default: value stored in .pt).",
     )
+    parser.add_argument(
+        "--train_view_mode",
+        type=str,
+        default="per_epoch",
+        choices=["per_epoch", "per_image", "clean"],
+        help="View selection strategy when train['gallery_feats'] is 3D [M, N_img, D].",
+    )
+    parser.add_argument(
+        "--max_train_views",
+        type=int,
+        default=0,
+        help="If > 0, cap usable views from a 3D multi-view bundle to min(max_train_views, M).",
+    )
 
     ######################## gallery-context architecture ########################
     parser.add_argument("--embed_dim", type=int, default=512)
@@ -295,6 +308,57 @@ def _build_split_inputs(
     return q_in, g_in, q_pids, g_pids, base_similarity, effective_mode
 
 
+def _select_train_view_split(
+    train_split: Dict[str, torch.Tensor],
+    view_mode: str,
+    epoch: int,
+    max_views: int,
+    seed: int,
+) -> Tuple[Dict[str, torch.Tensor], int, str]:
+    g_feats = train_split["gallery_feats"]
+    if g_feats.ndim == 2:
+        return train_split, 1, "single"
+    if g_feats.ndim != 3:
+        raise ValueError(
+            f"Expected train['gallery_feats'] to be 2D or 3D, got shape {tuple(g_feats.shape)}"
+        )
+
+    total_views, num_imgs = int(g_feats.shape[0]), int(g_feats.shape[1])
+    usable_views = min(total_views, max_views) if max_views > 0 else total_views
+    has_aux = "gallery_aux" in train_split
+
+    if view_mode == "clean" or usable_views == 1:
+        selected_g = g_feats[0]
+        selected_aux = train_split["gallery_aux"][0] if has_aux else None
+        tag = "clean(view=0)"
+    elif view_mode == "per_epoch":
+        v = (epoch - 1) % usable_views
+        selected_g = g_feats[v]
+        selected_aux = train_split["gallery_aux"][v] if has_aux else None
+        tag = f"per_epoch(view={v}/{usable_views})"
+    elif view_mode == "per_image":
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(seed + epoch * 7919)
+        v_ids = torch.randint(0, usable_views, (num_imgs,), generator=gen)
+        img_ids = torch.arange(num_imgs)
+        selected_g = g_feats[v_ids, img_ids]
+        selected_aux = train_split["gallery_aux"][v_ids, img_ids] if has_aux else None
+        tag = f"per_image(M={usable_views})"
+    else:
+        raise ValueError(f"Unsupported --train_view_mode: {view_mode}")
+
+    selected: Dict[str, torch.Tensor] = {
+        "gallery_feats": selected_g,
+        "gallery_pids": train_split["gallery_pids"],
+        "query_feats": train_split["query_feats"],
+        "query_pids": train_split["query_pids"],
+    }
+    if "query_aux" in train_split and selected_aux is not None:
+        selected["query_aux"] = train_split["query_aux"]
+        selected["gallery_aux"] = selected_aux
+    return selected, usable_views, tag
+
+
 @torch.no_grad()
 def prepare_train_cache(
     train_split: Dict[str, torch.Tensor],
@@ -303,6 +367,7 @@ def prepare_train_cache(
     candidate_topk: int,
     device: torch.device,
     logger: logging.Logger,
+    log_prefix: str = "Pre-extracted",
 ) -> Dict[str, torch.Tensor]:
     q_in, g_in, q_pids, g_pids, _, effective_mode = _build_split_inputs(
         train_split, branch_mode, aux_weight, device, compute_full_sim=False
@@ -371,7 +436,7 @@ def prepare_train_cache(
     r1 = 100.0 * r1_hits / max(1, num_queries)
     rk = 100.0 * rk_hits / max(1, num_queries)
     msg = (
-        f"Pre-extracted {num_imgs} train images, {active_q.shape[0]}/{num_queries} active queries "
+        f"{log_prefix} {num_imgs} train images, {active_q.shape[0]}/{num_queries} active queries "
         f"(K={k}, mode={effective_mode}, feat_dim={g_in.shape[1]}) | train base R@1={r1:.2f}%"
     )
     if k >= 5:
@@ -630,7 +695,7 @@ def main() -> None:
             "Embedding bundle was exported with --test_only (no train split). Run with --eval_only."
         )
     num_train_imgs = (
-        int(bundle["train"]["gallery_feats"].shape[0]) if has_train_split else num_test_imgs
+        int(bundle["train"]["gallery_feats"].shape[-2]) if has_train_split else num_test_imgs
     )
     alphas = (
         build_alpha_grid(args.alpha_min, args.alpha_max, args.alpha_step)
@@ -719,14 +784,31 @@ def main() -> None:
             f"Consider smaller --candidate_topk (e.g., 100) with --eval_candidate_topk all, or --disable_transformer."
         )
 
+    train_split_raw = bundle["train"]
+    is_3d = train_split_raw["gallery_feats"].ndim == 3
+    available_views = int(train_split_raw["gallery_feats"].shape[0]) if is_3d else 1
+    initial_split, usable_views, init_view_tag = _select_train_view_split(
+        train_split_raw, args.train_view_mode, epoch=1, max_views=args.max_train_views, seed=args.seed
+    )
+    dynamic_views = is_3d and usable_views > 1 and args.train_view_mode in ("per_epoch", "per_image")
+    view_info = f"{usable_views}({args.train_view_mode if dynamic_views else 'static'})"
+
     train_cache = prepare_train_cache(
-        bundle["train"],
+        initial_split,
         args.branch_mode,
         aux_weight,
         train_topk,
         device,
         train_logger,
+        log_prefix="Pre-extracted",
     )
+    del initial_split
+    if is_3d:
+        train_logger.info(
+            f"Multi-view train cache detected: available_views={available_views}, "
+            f"usable_views={usable_views}, mode={args.train_view_mode}, dynamic={dynamic_views}, "
+            f"ep1_tag={init_view_tag}"
+        )
     evaluator = EmbeddingEvaluator(
         bundle["test"],
         args.branch_mode,
@@ -758,7 +840,7 @@ def main() -> None:
     train_logger.info(
         f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
         f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}, "
-        f"train_K={train_topk}, eval_K={eval_topk}, grad_accum={args.grad_accum_steps}) | "
+        f"train_K={train_topk}, eval_K={eval_topk}, views={view_info}, grad_accum={args.grad_accum_steps}) | "
         f"baseline={baseline} dataset={ds_tag} aux_weight={aux_weight:.2f}"
     )
 
@@ -796,6 +878,32 @@ def main() -> None:
     )
 
     for epoch in range(1, args.num_epoch + 1):
+        if dynamic_views and epoch > 1:
+            del train_cache, gallery_feats, query_feats, topk_indices, topk_base, topk_pos
+            ep_split, _, view_tag = _select_train_view_split(
+                train_split_raw,
+                args.train_view_mode,
+                epoch=epoch,
+                max_views=args.max_train_views,
+                seed=args.seed,
+            )
+            train_cache = prepare_train_cache(
+                ep_split,
+                args.branch_mode,
+                aux_weight,
+                train_topk,
+                device,
+                train_logger,
+                log_prefix=f"Refreshed ep {epoch} ({view_tag})",
+            )
+            del ep_split
+            gallery_feats = train_cache["gallery_feats"]
+            query_feats = train_cache["query_feats"]
+            topk_indices = train_cache["topk_indices"]
+            topk_base = train_cache["topk_base"]
+            topk_pos = train_cache["topk_pos"]
+            num_active = query_feats.shape[0]
+
         for meter in meters.values():
             meter.reset()
         model.train()

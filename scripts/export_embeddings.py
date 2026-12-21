@@ -13,15 +13,18 @@ from __future__ import annotations
 import argparse
 import os
 import os.path as op
+import random
 import re
 import sys
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Tuple
+from typing import Any, Callable, Dict, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+import torchvision.transforms as T
 from prettytable import PrettyTable
 from torch.utils.data import DataLoader
 import yaml
@@ -95,6 +98,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text_length", type=int, default=77)
     parser.add_argument("--batch_size", type=int, default=256)
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument(
+        "--num_train_views",
+        type=int,
+        default=1,
+        help="Number of gallery image views to extract for the train split (1 keeps legacy 2D [N_img, D]).",
+    )
+    parser.add_argument(
+        "--train_view_aug",
+        type=str,
+        default="irra",
+        choices=["irra", "no_erase", "flip"],
+        help="Augmentation preset for augmented train views.",
+    )
+    parser.add_argument(
+        "--no_clean_view",
+        action="store_true",
+        help="Apply augmentation to view 0 as well instead of keeping view 0 clean.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=1,
+        help="Base random seed for deterministic per-view augmentation.",
+    )
 
     # Baseline-specific optional overrides
     parser.add_argument("--select_ratio", type=float, default=None, help="Override select_ratio for RDE/ITSELF.")
@@ -391,17 +418,48 @@ def _encode_text_main(model: torch.nn.Module, baseline: str, caption: torch.Tens
     return model.encode_text(caption)
 
 
+def build_train_view_transform(img_size: Tuple[int, int], preset: str) -> Callable:
+    height, width = img_size
+    mean = [0.48145466, 0.4578275, 0.40821073]
+    std = [0.26862954, 0.26130258, 0.27577711]
+
+    if preset == "irra":
+        return build_transforms(img_size=img_size, aug=True, is_train=True)
+    if preset == "no_erase":
+        return T.Compose(
+            [
+                T.Resize((height, width)),
+                T.RandomHorizontalFlip(0.5),
+                T.Pad(10),
+                T.RandomCrop((height, width)),
+                T.ToTensor(),
+                T.Normalize(mean=mean, std=std),
+            ]
+        )
+    if preset == "flip":
+        return build_transforms(img_size=img_size, aug=False, is_train=True)
+    raise ValueError(f"Unsupported --train_view_aug preset: {preset}")
+
+
+def _make_worker_init_fn(view_seed: int) -> Callable[[int], None]:
+    def _init_fn(worker_id: int) -> None:
+        ws = view_seed + worker_id
+        random.seed(ws)
+        np.random.seed(ws % (2**32))
+        torch.manual_seed(ws)
+
+    return _init_fn
+
+
 @torch.no_grad()
-def extract_split_embeddings(
+def _extract_image_embeddings(
     model: torch.nn.Module,
     baseline: str,
     img_loader: DataLoader,
-    txt_loader: DataLoader,
     device: torch.device,
     has_aux: bool,
-) -> Dict[str, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     model.eval()
-
     g_pids, g_main, g_aux = [], [], []
     for pid, img in img_loader:
         img = img.to(device, non_blocking=True)
@@ -417,6 +475,21 @@ def extract_split_embeddings(
                 raise ValueError(f"Unexpected aux branch for {baseline}")
             g_aux.append(F.normalize(feat_aux.float(), dim=-1).half().cpu())
 
+    cat_main = torch.cat(g_main, dim=0)
+    cat_pids = torch.cat(g_pids, dim=0)
+    cat_aux = torch.cat(g_aux, dim=0) if has_aux else None
+    return cat_main, cat_pids, cat_aux
+
+
+@torch.no_grad()
+def _extract_text_embeddings(
+    model: torch.nn.Module,
+    baseline: str,
+    txt_loader: DataLoader,
+    device: torch.device,
+    has_aux: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    model.eval()
     q_pids, q_main, q_aux = [], [], []
     for pid, caption in txt_loader:
         caption = caption.to(device, non_blocking=True)
@@ -432,16 +505,107 @@ def extract_split_embeddings(
                 raise ValueError(f"Unexpected aux branch for {baseline}")
             q_aux.append(F.normalize(feat_aux.float(), dim=-1).half().cpu())
 
+    cat_main = torch.cat(q_main, dim=0)
+    cat_pids = torch.cat(q_pids, dim=0)
+    cat_aux = torch.cat(q_aux, dim=0) if has_aux else None
+    return cat_main, cat_pids, cat_aux
+
+
+@torch.no_grad()
+def extract_split_embeddings(
+    model: torch.nn.Module,
+    baseline: str,
+    img_loader: DataLoader,
+    txt_loader: DataLoader,
+    device: torch.device,
+    has_aux: bool,
+) -> Dict[str, torch.Tensor]:
+    g_main, g_pids, g_aux = _extract_image_embeddings(
+        model, baseline, img_loader, device, has_aux
+    )
+    q_main, q_pids, q_aux = _extract_text_embeddings(
+        model, baseline, txt_loader, device, has_aux
+    )
     split_data: Dict[str, torch.Tensor] = {
-        "gallery_feats": torch.cat(g_main, dim=0),
-        "gallery_pids": torch.cat(g_pids, dim=0),
-        "query_feats": torch.cat(q_main, dim=0),
-        "query_pids": torch.cat(q_pids, dim=0),
+        "gallery_feats": g_main,
+        "gallery_pids": g_pids,
+        "query_feats": q_main,
+        "query_pids": q_pids,
     }
-    if has_aux:
-        split_data["gallery_aux"] = torch.cat(g_aux, dim=0)
-        split_data["query_aux"] = torch.cat(q_aux, dim=0)
+    if has_aux and g_aux is not None and q_aux is not None:
+        split_data["gallery_aux"] = g_aux
+        split_data["query_aux"] = q_aux
     return split_data
+
+
+@torch.no_grad()
+def extract_multiview_train_embeddings(
+    model: torch.nn.Module,
+    baseline: str,
+    train_g_pids: list[int],
+    train_g_paths: list[str],
+    eval_transform: Callable,
+    aug_transform: Callable,
+    train_txt_loader: DataLoader,
+    device: torch.device,
+    has_aux: bool,
+    num_views: int,
+    include_clean_view: bool,
+    aug_preset: str,
+    batch_size: int,
+    num_workers: int,
+    seed: int,
+) -> Dict[str, torch.Tensor]:
+    q_main, q_pids, q_aux = _extract_text_embeddings(
+        model, baseline, train_txt_loader, device, has_aux
+    )
+
+    g_views_main, g_views_aux = [], []
+    g_pids_ref: torch.Tensor | None = None
+    for v in range(num_views):
+        is_clean = v == 0 and include_clean_view
+        view_transform = eval_transform if is_clean else aug_transform
+        view_label = "clean" if is_clean else f"aug={aug_preset}"
+        view_seed = seed + v * 10000
+
+        random.seed(view_seed)
+        np.random.seed(view_seed % (2**32))
+        torch.manual_seed(view_seed)
+        gen = torch.Generator()
+        gen.manual_seed(view_seed)
+
+        view_loader = DataLoader(
+            ImageDataset(train_g_pids, train_g_paths, view_transform),
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            worker_init_fn=_make_worker_init_fn(view_seed),
+            generator=gen,
+        )
+        g_main, g_pids, g_aux = _extract_image_embeddings(
+            model, baseline, view_loader, device, has_aux
+        )
+        if g_pids_ref is None:
+            g_pids_ref = g_pids
+        g_views_main.append(g_main)
+        if has_aux and g_aux is not None:
+            g_views_aux.append(g_aux)
+        print(
+            f"  [view {v + 1}/{num_views}] ({view_label}, seed={view_seed}) "
+            f"extracted {tuple(g_main.shape)}"
+        )
+
+    assert g_pids_ref is not None
+    train_data: Dict[str, torch.Tensor] = {
+        "gallery_feats": torch.stack(g_views_main, dim=0),
+        "gallery_pids": g_pids_ref,
+        "query_feats": q_main,
+        "query_pids": q_pids,
+    }
+    if has_aux and g_views_aux and q_aux is not None:
+        train_data["gallery_aux"] = torch.stack(g_views_aux, dim=0)
+        train_data["query_aux"] = q_aux
+    return train_data
 
 
 def compute_chunked_similarity(
@@ -526,6 +690,8 @@ def evaluate_exported_split(
 
 def main() -> None:
     args = parse_args()
+    if args.num_train_views < 1:
+        raise ValueError(f"--num_train_views must be >= 1, got {args.num_train_views}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ckpt_path = resolve_ckpt_path(args.ckpt)
@@ -563,12 +729,6 @@ def main() -> None:
         train_q_pids.append(pid)
         train_q_caps.append(caption)
 
-    train_img_loader = DataLoader(
-        ImageDataset(train_g_pids, train_g_paths, eval_transform),
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-    )
     train_txt_loader = DataLoader(
         TextDataset(train_q_pids, train_q_caps, text_length=text_length),
         batch_size=args.batch_size,
@@ -591,13 +751,52 @@ def main() -> None:
     )
 
     has_aux = len(branch_names) > 1
+    include_clean_view = not args.no_clean_view
     if args.test_only:
         print("Skipping train split (--test_only)")
         train_data = None
-    else:
-        print(f"Extracting train embeddings ({len(train_g_paths)} images, {len(train_q_caps)} queries)...")
+    elif args.num_train_views == 1:
+        single_transform = (
+            eval_transform
+            if include_clean_view
+            else build_train_view_transform(img_size, args.train_view_aug)
+        )
+        single_img_loader = DataLoader(
+            ImageDataset(train_g_pids, train_g_paths, single_transform),
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+        )
+        print(
+            f"Extracting train embeddings ({len(train_g_paths)} images, {len(train_q_caps)} queries, "
+            f"views=1, {'clean' if include_clean_view else f'aug={args.train_view_aug}'})..."
+        )
         train_data = extract_split_embeddings(
-            model, args.baseline, train_img_loader, train_txt_loader, device, has_aux
+            model, args.baseline, single_img_loader, train_txt_loader, device, has_aux
+        )
+    else:
+        aug_transform = build_train_view_transform(img_size, args.train_view_aug)
+        print(
+            f"Extracting multi-view train embeddings ({len(train_g_paths)} images, "
+            f"{len(train_q_caps)} queries, views={args.num_train_views}, "
+            f"aug={args.train_view_aug}, clean_view0={include_clean_view})..."
+        )
+        train_data = extract_multiview_train_embeddings(
+            model=model,
+            baseline=args.baseline,
+            train_g_pids=train_g_pids,
+            train_g_paths=train_g_paths,
+            eval_transform=eval_transform,
+            aug_transform=aug_transform,
+            train_txt_loader=train_txt_loader,
+            device=device,
+            has_aux=has_aux,
+            num_views=args.num_train_views,
+            include_clean_view=include_clean_view,
+            aug_preset=args.train_view_aug,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            seed=args.seed,
         )
     print(
         f"Extracting {args.val_dataset} embeddings "
@@ -627,6 +826,9 @@ def main() -> None:
         "ckpt_path": args.ckpt if _parse_hf_spec(args.ckpt) else op.abspath(ckpt_path),
         "branch_names": branch_names,
         "aux_weight": aux_weight,
+        "num_train_views": args.num_train_views,
+        "train_view_aug": args.train_view_aug,
+        "clean_view0": include_clean_view,
         "train": train_data,
         "test": test_data,
         "test_base_metrics": test_metrics,
