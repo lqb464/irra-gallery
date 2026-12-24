@@ -871,6 +871,9 @@ def main() -> None:
     best_gal_map_ep = 0
     best_ctx_r1 = -1.0
     best_ctx_map = -1.0
+    best_sweep_ep_r1 = -1.0
+    best_sweep_ep_r1_alpha = 0.0
+    best_sweep_ep_r1_ep = 0
     per_alpha_best = (
         {a: {"r1": -1.0, "r1_ep": 0, "map": -1.0, "map_ep": 0} for a in alphas}
         if args.alpha_sweep_each_epoch
@@ -977,6 +980,12 @@ def main() -> None:
                     if row["mAP"] > st["map"]:
                         st["map"] = row["mAP"]
                         st["map_ep"] = epoch
+                ep_best_r1_row = max(ep_rows, key=lambda r: r["R1"])
+                if ep_best_r1_row["R1"] > best_sweep_ep_r1:
+                    best_sweep_ep_r1 = ep_best_r1_row["R1"]
+                    best_sweep_ep_r1_alpha = ep_best_r1_row["alpha"]
+                    best_sweep_ep_r1_ep = epoch
+                    checkpointer.save("best_sweep", num_epoch=args.num_epoch, epoch=epoch)
 
         learned_alpha = meter_scalar(model.gallery_context.rerank_alpha)
         alpha_std = model.gallery_context.rerank_alpha_std
@@ -1022,6 +1031,15 @@ def main() -> None:
             ep_table.custom_format[col] = lambda f, v: f"{v:+.3f}"
         train_logger.info("Alpha sweep per-epoch best across all epochs:")
         evaluator.logger.info("\n" + str(ep_table))
+        best_pe_a_r1 = max(alphas, key=lambda a: per_alpha_best[a]["r1"])
+        best_pe_a_map = max(alphas, key=lambda a: per_alpha_best[a]["map"])
+        st_r1 = per_alpha_best[best_pe_a_r1]
+        st_map = per_alpha_best[best_pe_a_map]
+        train_logger.info(
+            f"Alpha sweep per-epoch best ({baseline} on {ds_tag}) | "
+            f"best R@1={st_r1['r1']:.3f} (alpha={best_pe_a_r1:.2f}, ep={st_r1['r1_ep']}, dR1={st_r1['r1'] - b_r1:+.3f}) | "
+            f"best mAP={st_map['map']:.3f} (alpha={best_pe_a_map:.2f}, ep={st_map['map_ep']}, dmAP={st_map['map'] - b_map:+.3f})"
+        )
 
     if args.alpha_sweep:
         best_ckpt = op.join(args.output_dir, "best.pth")
