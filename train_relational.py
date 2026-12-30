@@ -612,8 +612,8 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=1e-2)
-    p.add_argument("--sem_lr", type=float, default=2e-4)
-    p.add_argument("--sem_weight_decay", type=float, default=1e-3)
+    p.add_argument("--sem_lr", type=float, default=4e-5)
+    p.add_argument("--sem_weight_decay", type=float, default=2e-2)
     p.add_argument("--sem_dropout", type=float, default=0.3)
     p.add_argument("--num_epoch", type=int, default=20)
     p.add_argument("--warmup_epochs", type=int, default=2)
@@ -757,7 +757,7 @@ def main() -> None:
         f"params={total_params:,} d={args.d_model} L={args.num_layers} H={args.nhead} "
         f"K={k} k_recip={args.k_recip} qb_topk={args.qb_topk} qbnorm_cand={args.use_qbnorm_candidates} "
         f"res_scale={args.res_scale} reg={args.reg_weight} lr={args.lr} "
-        f"sem_lr={args.sem_lr} sem_drop={args.sem_dropout} "
+        f"sem_lr={args.sem_lr} sem_wd={args.sem_weight_decay} sem_drop={args.sem_dropout} "
         f"views={args.max_train_views}({args.train_view_mode})"
     )
     print(f"\n================ {baseline} / {args.mode} ({args.loss_mode}) | params={total_params:,} ================")
