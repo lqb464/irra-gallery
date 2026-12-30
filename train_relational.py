@@ -612,6 +612,9 @@ def parse_args() -> argparse.Namespace:
 
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=1e-2)
+    p.add_argument("--sem_lr", type=float, default=2e-4)
+    p.add_argument("--sem_weight_decay", type=float, default=1e-3)
+    p.add_argument("--sem_dropout", type=float, default=0.3)
     p.add_argument("--num_epoch", type=int, default=20)
     p.add_argument("--warmup_epochs", type=int, default=2)
     p.add_argument("--batch_size", type=int, default=256)
@@ -729,10 +732,22 @@ def main() -> None:
         res_scale=args.res_scale,
         use_hybrid_semantic=(args.mode == "hybrid"),
         sem_dim=sem_dim,
+        sem_dropout=args.sem_dropout,
     ).to(device)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    rel_params, sem_params = [], []
+    for pname, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if pname.startswith(("sem_q_proj.", "sem_c_proj.")):
+            sem_params.append(param)
+        else:
+            rel_params.append(param)
+    param_groups = [{"params": rel_params, "lr": args.lr, "weight_decay": args.weight_decay}]
+    if sem_params:
+        param_groups.append({"params": sem_params, "lr": args.sem_lr, "weight_decay": args.sem_weight_decay})
+    optimizer = torch.optim.AdamW(param_groups)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lr_lambda=lambda e: _lr_lambda(e, args.warmup_epochs, args.num_epoch)
     )
@@ -742,6 +757,7 @@ def main() -> None:
         f"params={total_params:,} d={args.d_model} L={args.num_layers} H={args.nhead} "
         f"K={k} k_recip={args.k_recip} qb_topk={args.qb_topk} qbnorm_cand={args.use_qbnorm_candidates} "
         f"res_scale={args.res_scale} reg={args.reg_weight} lr={args.lr} "
+        f"sem_lr={args.sem_lr} sem_drop={args.sem_dropout} "
         f"views={args.max_train_views}({args.train_view_mode})"
     )
     print(f"\n================ {baseline} / {args.mode} ({args.loss_mode}) | params={total_params:,} ================")

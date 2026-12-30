@@ -330,6 +330,7 @@ class RelationalGraphReranker(nn.Module):
         res_scale: float = 0.5,
         use_hybrid_semantic: bool = False,
         sem_dim: int = 512,
+        sem_dropout: float = 0.3,
     ) -> None:
         super().__init__()
         self.use_hybrid_semantic = bool(use_hybrid_semantic)
@@ -337,12 +338,16 @@ class RelationalGraphReranker(nn.Module):
         eff_node_dim = node_dim + (2 if self.use_hybrid_semantic else 0)
 
         if self.use_hybrid_semantic:
-            self.sem_proj = nn.Linear(sem_dim, sem_dim)
-            nn.init.zeros_(self.sem_proj.weight)
-            nn.init.zeros_(self.sem_proj.bias)
-            self.sem_drop = nn.Dropout(dropout)
+            self.sem_q_proj = nn.Linear(sem_dim, sem_dim)
+            self.sem_c_proj = nn.Linear(sem_dim, sem_dim)
+            nn.init.zeros_(self.sem_q_proj.weight)
+            nn.init.zeros_(self.sem_q_proj.bias)
+            nn.init.zeros_(self.sem_c_proj.weight)
+            nn.init.zeros_(self.sem_c_proj.bias)
+            self.sem_drop = nn.Dropout(sem_dropout)
         else:
-            self.sem_proj = None
+            self.sem_q_proj = None
+            self.sem_c_proj = None
             self.sem_drop = None
 
         self.node_in = nn.Sequential(
@@ -377,14 +382,14 @@ class RelationalGraphReranker(nn.Module):
         s_main: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x_in = node_feats
-        if self.use_hybrid_semantic and self.sem_proj is not None:
+        if self.use_hybrid_semantic and self.sem_q_proj is not None and self.sem_c_proj is not None:
             assert q_main is not None and c_main is not None and s_main is not None
             qn = F.normalize(q_main.float(), dim=-1)
             cn = F.normalize(c_main.float(), dim=-1)
             qd = self.sem_drop(qn) if self.training else qn
             cd = self.sem_drop(cn) if self.training else cn
-            q_sem = F.normalize(qn + self.sem_proj(qd), dim=-1)
-            c_sem = F.normalize(cn + self.sem_proj(cd), dim=-1)
+            q_sem = F.normalize(qn + self.sem_q_proj(qd), dim=-1)
+            c_sem = F.normalize(cn + self.sem_c_proj(cd), dim=-1)
             s_sem = (q_sem.unsqueeze(1) * c_sem).sum(dim=-1)
             s_sem_diff = s_sem - s_main.float()
             x_in = torch.cat([x_in, s_sem.unsqueeze(-1), s_sem_diff.unsqueeze(-1)], dim=-1)
