@@ -476,9 +476,9 @@ def evaluate_relational(
     sweep_rows: List[Dict] = []
     rerank_m = None
     blend05_m = None
+    sim_buf = base_sim.clone()
     for a in alphas:
         adj = a * base_topk + (1.0 - a) * rerank_topk
-        sim_buf = base_sim.clone()
         sim_buf.scatter_(1, topk_ids, _place_reranked(adj, outside_max))
         r1, r5, r10, m_ap, m_inp = rank_fast(sim_buf, q_pids, g_pids, max_rank=10)
         row = {
@@ -490,6 +490,7 @@ def evaluate_relational(
             rerank_m = (r1, r5, r10, m_ap, m_inp)
         if abs(a - 0.5) < 1e-6:
             blend05_m = (r1, r5, r10, m_ap, m_inp)
+    del sim_buf
 
     assert rerank_m is not None and blend05_m is not None
     return rerank_m, blend05_m, sweep_rows, ms_per_q
@@ -593,7 +594,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--diag_only", action="store_true", help="Run Stage A training-free diagnostic only.")
 
-    p.add_argument("--mode", default="relational", choices=["relational", "hybrid"])
+    p.add_argument("--mode", default="hybrid", choices=["relational", "hybrid"])
     p.add_argument("--loss_mode", default="ce", choices=["ce", "ce_mil"])
     p.add_argument("--candidate_topk", type=int, default=10)
     p.add_argument("--k_recip", type=int, default=20)
