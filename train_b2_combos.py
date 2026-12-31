@@ -52,6 +52,7 @@ from train_relational import (
     set_seed,
     setup_file_logger,
 )
+from utils.hcr_log_format import format_hcr_log_text
 from utils.metrics import rank as reference_rank
 
 
@@ -640,13 +641,17 @@ def evaluate_ensemble_scores(
         "blend_50_50": {
             "R1": row_50_50["R1"], "dR1": row_50_50["dR1"],
             "R5_at_R1": row_50_50["R5"], "dR5_at_R1": row_50_50["dR5"],
+            "R10": row_50_50["R10"],
             "mAP": row_50_50["mAP"], "dmAP": row_50_50["dmAP"],
+            "mINP": row_50_50["mINP"],
         },
         "blend_fixed_3way": {
             "weights": [0.2, 0.4, 0.4],
             "R1": row_fixed_3way["R1"], "dR1": row_fixed_3way["dR1"],
             "R5_at_R1": row_fixed_3way["R5"], "dR5_at_R1": row_fixed_3way["dR5"],
+            "R10": row_fixed_3way["R10"],
             "mAP": row_fixed_3way["mAP"], "dmAP": row_fixed_3way["dmAP"],
+            "mINP": row_fixed_3way["mINP"],
         },
         "sweep_per_ep": {
             "R1": s_r1["R1"], "R1_a": s_r1["w_base"], "R1_ep": 0,
@@ -2793,7 +2798,6 @@ def main() -> None:
             assert s_b2_test_a0 is not None and s_b2_test_map is not None and s_b2_test_sweep is not None
             ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
             ens_dir.mkdir(parents=True, exist_ok=True)
-            ens_logger = setup_file_logger(ens_dir / "train_log.txt", f"{baseline.upper()}.ensemble.{loss_mode}")
 
             ens_r1 = evaluate_ensemble_scores(
                 exact_ranker, test_cache["base_topk"], s_old_test_a02, s_b2_test_a0,
@@ -2806,18 +2810,6 @@ def main() -> None:
             ens_sw = evaluate_ensemble_scores(
                 exact_ranker, test_cache["base_topk"], s_old_test_sweep, s_b2_test_sweep,
                 base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
-            )
-            ens_logger.info(
-                "best_R1 pair (raw, old best_a02 + b2 best) top-10 simplex:\n"
-                + str(make_simplex_table(ens_r1["all_rows"], top_n=10))
-            )
-            ens_logger.info(
-                "best_mAP pair (raw, old best_map + b2 best_map) top-10 simplex:\n"
-                + str(make_simplex_table(ens_map["all_rows"], top_n=10))
-            )
-            ens_logger.info(
-                "best_sweep pair (raw, old best_sweep + b2 best_sweep) top-10 simplex:\n"
-                + str(make_simplex_table(ens_sw["all_rows"], top_n=10))
             )
 
             hcr_oof = None
@@ -2857,11 +2849,6 @@ def main() -> None:
                         base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms,
                         step=0.1, score_mode=cal,
                     )
-                    if cal != "raw":
-                        ens_logger.info(
-                            f"{pair_tag} ({cal}) top-10 simplex:\n"
-                            + str(make_simplex_table(ens_obj["all_rows"], top_n=10))
-                        )
                     pair_out: Dict = {
                         "fixed_3way": ens_obj["blend_fixed_3way"],
                         "blend_50_50": ens_obj["blend_50_50"],
@@ -2904,7 +2891,7 @@ def main() -> None:
                         )
                         pair_out["adaptive_gate"] = gate_single
                         pair_out["adaptive_gate_cv_ens"] = gate_cv_ens
-                        msg = (
+                        print(
                             f"  [HCR {cal:6s} | {pair_tag:8s}] "
                             f"fixed={pair_out['fixed_3way']['R1']:.3f}({pair_out['fixed_3way']['dR1']:+.2f}) "
                             f"mAP={pair_out['fixed_3way']['mAP']:.3f} | "
@@ -2912,8 +2899,6 @@ def main() -> None:
                             f"Gate(ep={gate_single['best_ep_cv']}, b={gate_single['mean_beta']:.2f}) "
                             f"R1={gate_single['R1']:.3f}({gate_single['dR1']:+.2f}) mAP={gate_single['mAP']:.3f}"
                         )
-                        print(msg)
-                        ens_logger.info(msg)
                     cal_block[pair_tag] = pair_out
                 hcr_fusion[cal] = cal_block
 
@@ -2928,12 +2913,29 @@ def main() -> None:
                 "sweep_per_ep": ens_r1["sweep_per_ep"],
                 "simplex_66": _round_simplex_rows(ens_r1["all_rows"]),
                 "map_ckpt_pair": _compact_ens_dict(ens_map, include_simplex=True),
-                "sweep_ckpt_pair": _compact_ens_dict(ens_sw, include_simplex=False),
+                "sweep_ckpt_pair": _compact_ens_dict(ens_sw, include_simplex=True),
                 "hcr_fusion": hcr_fusion,
             }
             if hcr_oof is not None:
                 ens_summary["oof_stats"] = hcr_oof["oof_stats"]
                 del hcr_oof
+
+            formatted_log = format_hcr_log_text(
+                baseline=baseline,
+                ds_name=ds_name,
+                loss_mode=loss_mode,
+                base_m=base_m,
+                old_summary=old_summary,
+                b2_summary=b2_summary,
+                ens_summary=ens_summary,
+                fusion_calibrations=args.fusion_calibrations,
+            )
+            (ens_dir / "train_log.txt").write_text(formatted_log, encoding="utf-8")
+            flat_log_dir = Path(args.output_dir) / "formatted_logs"
+            flat_log_dir.mkdir(parents=True, exist_ok=True)
+            flat_log_path = flat_log_dir / f"{baseline}_{ds_name}_{loss_mode}_hcr_log.txt"
+            flat_log_path.write_text(formatted_log, encoding="utf-8")
+
             (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
             loss_out["ensemble_parallel"] = ens_summary
 
@@ -2946,6 +2948,7 @@ def main() -> None:
                 f"| simplex{sr['w_r1']}: R1={sr['R1']:.3f}({sr['dR1']:+.3f}) R5@R1={sr['R5_at_R1']:.3f}({sr['dR5_at_R1']:+.3f}) "
                 f"| best_mAP_pair: mAP={mp['mAP']:.3f}({mp['dmAP']:+.3f}) ---"
             )
+            print(f"  Saved formatted 66-row ASCII log -> {flat_log_path}")
 
         if "stack_old_to_b2" in methods:
             assert s_old_oof is not None and s_old_test_a02 is not None
