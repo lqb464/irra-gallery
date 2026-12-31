@@ -1,15 +1,14 @@
-"""Benchmark HCR-Rerank (`old_gc` + `b2` + `ensemble_parallel`) across backbones & datasets.
+"""Train and evaluate the single HCR-Rerank architecture (`CST` + `EBGR` + `HCR Fusion`).
 
-Default 3-way comparison (loss: ce_mil, zero test leakage, strict R@5@R1 — NO BestR5):
-  - old_gc            : Standalone GalleryContext / CST (b+c+d, ~2.37M, lr=4e-5 * 5 = 2e-4)
-  - b2                : Standalone B2 HybridRelationalReranker / EBGR (~594K, sem_lr=4e-5, sem_wd=2e-2)
-  - ensemble_parallel : HCR-Rerank score fusion (raw + zscore calibration, full 66-pt simplex saved
-                        for both best_R1 and best_mAP pairs, plus zero-leakage PID- & gallery-disjoint
-                        2-fold OOF weight selection and QueryAdaptiveFusionGate ~2.2K params).
+Runs exclusively:
+  - Branch 1 (`old_gc` / `CST`): GalleryContext (b+c+d, ~2.37M, lr=4e-5 * 5 = 2e-4)
+  - Branch 2 (`b2` / `EBGR`)   : HybridRelationalReranker (~594K, ce_mil, sem_lr=4e-5, sem_wd=2e-2)
+  - Fusion (`ensemble_parallel`): raw + zscore calibration, full 66-pt simplex saved for both
+                                  best_R1 and best_mAP pairs, plus zero-leakage PID- & gallery-disjoint
+                                  2-fold OOF weight selection and QueryAdaptiveFusionGate (~2.2K params).
 
-Also supports optional b2_ctxq, stack_old_to_b2, and stack_b2_to_old via --methods.
-Includes TopKExactRanker (exact tail-invariant CMC/mAP/mINP, ~1ms/eval on ICFG-PEDES 19,848x19,848)
-and Cross-Dataset checkpoint metadata (best_R1 + best_mAP + adaptive gate).
+Outputs clean sweep_11x11-style 66-row ASCII logs (`formatted_logs/*_hcr_log.txt`),
+TopKExactRanker exact tail-invariant metrics, and Cross-Dataset checkpoint metadata.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
-from prettytable import PrettyTable
 
 from model.gallery_context import GalleryContext
 from model.hcr_fusion import (
@@ -54,16 +52,6 @@ from train_relational import (
 )
 from utils.hcr_log_format import format_hcr_log_text
 from utils.metrics import rank as reference_rank
-
-
-ALL_METHODS = [
-    "old_gc",
-    "b2",
-    "b2_ctxq",
-    "ensemble_parallel",
-    "stack_old_to_b2",
-    "stack_b2_to_old",
-]
 
 
 class TopKExactRanker:
@@ -291,23 +279,18 @@ def build_rel_optimizer(
     weight_decay: float,
     sem_lr: float,
     sem_weight_decay: float,
-    ctx_lr: float,
     num_epoch: int,
     warmup_epochs: int,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
-    rel_params, sem_params, ctx_params = [], [], []
+    rel_params, sem_params = [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if pname.startswith(("sem_q_proj.", "sem_c_proj.", "ctx_in_proj.", "ctx_out_proj.")):
+        if pname.startswith(("sem_q_proj.", "sem_c_proj.")):
             sem_params.append(param)
-        elif pname.startswith(("ctx_type_embed.", "ctx_rank_embed.", "ctx_in_norm.", "ctx_encoder.")):
-            ctx_params.append(param)
         else:
             rel_params.append(param)
     param_groups = [{"params": rel_params, "lr": lr, "weight_decay": weight_decay}]
-    if ctx_params:
-        param_groups.append({"params": ctx_params, "lr": ctx_lr, "weight_decay": weight_decay})
     if sem_params:
         param_groups.append({"params": sem_params, "lr": sem_lr, "weight_decay": sem_weight_decay})
     optimizer = torch.optim.AdamW(param_groups)
@@ -315,14 +298,6 @@ def build_rel_optimizer(
         optimizer, lr_lambda=lambda e: _lr_lambda(e, warmup_epochs, num_epoch)
     )
     return optimizer, scheduler
-
-
-def make_old_extra_feats(s_old: torch.Tensor, s_base: torch.Tensor) -> torch.Tensor:
-    """Build 3 domain-invariant Stage-1 GalleryContext features [B, K, 3]."""
-    so = s_old.float()
-    sb = s_base.float()
-    so_rel = so - so.amax(dim=-1, keepdim=True)
-    return torch.stack([so, so - sb, so_rel], dim=-1)
 
 
 def apply_fold_qbnorm_to_node_feats(
@@ -444,13 +419,11 @@ def predict_rel_scores(
     topk_ids: torch.Tensor,
     device: torch.device,
     q_abs_ids: Optional[torch.Tensor] = None,
-    extra_node_feats: Optional[torch.Tensor] = None,
     batch_size: int = 256,
     measure_ms: bool = False,
 ) -> Tuple[torch.Tensor, float]:
     model.eval()
-    need_sem = model.use_hybrid_semantic or model.use_ctx_query
-    need_extra = model.extra_node_dim > 0
+    need_sem = model.use_hybrid_semantic
     num_q = int(node_feats.shape[0])
     if measure_ms and device.type == "cuda":
         torch.cuda.synchronize()
@@ -462,7 +435,7 @@ def predict_rel_scores(
         nf_c = node_feats[start:end].to(device=device, dtype=torch.float32)
         ef_c = edge_feats[start:end].to(device=device, dtype=torch.float32)
         sb_c = base_topk[start:end].to(device=device, dtype=torch.float32)
-        qm_c = cm_c = sm_c = ex_c = None
+        qm_c = cm_c = sm_c = None
         if need_sem:
             if q_abs_ids is not None:
                 qm_c = q_main[q_abs_ids[start:end]].to(device=device, dtype=torch.float32)
@@ -470,10 +443,7 @@ def predict_rel_scores(
                 qm_c = q_main[start:end].to(device=device, dtype=torch.float32)
             cm_c = g_main[topk_ids[start:end].to(device=g_main.device)].to(device=device, dtype=torch.float32)
             sm_c = s_main_tk[start:end].to(device=device, dtype=torch.float32)
-        if need_extra:
-            assert extra_node_feats is not None
-            ex_c = extra_node_feats[start:end].to(device=device, dtype=torch.float32)
-        sf_c, _ = model(nf_c, ef_c, sb_c, qm_c, cm_c, sm_c, extra_node_feats=ex_c)
+        sf_c, _ = model(nf_c, ef_c, sb_c, qm_c, cm_c, sm_c)
         chunks.append(sf_c.cpu().float())
 
     if measure_ms and device.type == "cuda":
@@ -679,19 +649,6 @@ def _compact_ens_dict(res: Dict, include_simplex: bool = False) -> Dict:
     return out
 
 
-def make_simplex_table(rows: List[Dict], top_n: int = 10) -> PrettyTable:
-    t = PrettyTable(["w_base", "w_m1", "w_m2", "R1", "R5", "R10", "mAP", "dR1", "dR5", "dmAP"])
-    for r in sorted(rows, key=lambda x: (x["R1"], x["mAP"]), reverse=True)[:top_n]:
-        t.add_row([r["w_base"], r["w_old"], r["w_b2"], r["R1"], r["R5"], r["R10"], r["mAP"], r["dR1"], r["dR5"], r["dmAP"]])
-    for col in ("w_base", "w_m1", "w_m2"):
-        t.custom_format[col] = lambda f, v: f"{v:.1f}"
-    for col in ("R1", "R5", "R10", "mAP"):
-        t.custom_format[col] = lambda f, v: f"{v:.3f}"
-    for col in ("dR1", "dR5", "dmAP"):
-        t.custom_format[col] = lambda f, v: f"{v:+.3f}"
-    return t
-
-
 def build_epoch_caches(
     train_split: Dict[str, torch.Tensor],
     q_fold_id: torch.Tensor,
@@ -699,10 +656,9 @@ def build_epoch_caches(
     k: int,
     args: argparse.Namespace,
     device: torch.device,
-    need_val_cache: bool,
     need_fold_qbnorm: bool,
-) -> Tuple[List[Dict], Optional[Dict]]:
-    """Prebuild 20-epoch multi-view cache (+ optional clean val_cache & fold QB-Norm) ONCE per pair."""
+) -> List[Dict]:
+    """Prebuild 20-epoch multi-view cache (+ optional fold QB-Norm) ONCE per pair."""
     g_raw = train_split["gallery_feats"]
     q_m_tr = train_split["query_feats"]
     has_aux = "query_aux" in train_split and "gallery_aux" in train_split and aux_weight > 0.0
@@ -713,52 +669,6 @@ def build_epoch_caches(
 
     f0_mask = q_fold_id == 0
     f1_mask = q_fold_id == 1
-
-    val_cache: Optional[Dict] = None
-    if need_val_cache:
-        g_v0 = g_raw[0] if g_raw.ndim == 3 else g_raw
-        ga_v0 = g_aux_raw[0] if (has_aux and g_aux_raw is not None and g_aux_raw.ndim == 3) else g_aux_raw
-        qb_f0_v0 = compute_qbnorm_stats(
-            q_bank_main=q_m_tr[f0_mask], g_main=g_v0, device=device,
-            q_bank_aux=q_a_tr[f0_mask] if has_aux and q_a_tr is not None else None,
-            g_aux=ga_v0,
-            q_bank_pids=q_p_tr[f0_mask], g_pids=g_p_tr,
-            aux_weight=aux_weight, qb_topk=args.qb_topk,
-            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed,
-        )
-        qb_f1_v0 = compute_qbnorm_stats(
-            q_bank_main=q_m_tr[f1_mask], g_main=g_v0, device=device,
-            q_bank_aux=q_a_tr[f1_mask] if has_aux and q_a_tr is not None else None,
-            g_aux=ga_v0,
-            q_bank_pids=q_p_tr[f1_mask], g_pids=g_p_tr,
-            aux_weight=aux_weight, qb_topk=args.qb_topk,
-            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + 1,
-        )
-        graph_v0 = compute_reciprocal_gallery_graph(
-            g_main=g_v0, device=device, g_aux=ga_v0, aux_weight=aux_weight, k1=args.k_recip,
-        )
-        val_rel = build_split_relational_cache(
-            q_m_tr, g_v0, q_a_tr, ga_v0, q_p_tr, g_p_tr,
-            aux_weight, k, qb_f0_v0, graph_v0, device,
-            is_train=False, use_qbnorm_candidates=False, tau=args.temperature,
-        )
-        del graph_v0
-        nf_v0_f0 = val_rel["node_feats"].half()
-        nf_v0_f1 = apply_fold_qbnorm_to_node_feats(
-            val_rel["node_feats"], val_rel["base_topk"], val_rel["topk_ids"], qb_f1_v0
-        ).half()
-        val_cache = {
-            "g_v0": g_v0,
-            "node_feats_f0": nf_v0_f0,
-            "node_feats_f1": nf_v0_f1,
-            "edge_feats": val_rel["edge_feats"].half(),
-            "base_topk": val_rel["base_topk"],
-            "s_main_tk": val_rel["s_main_tk"],
-            "pos_mask": val_rel["pos_mask"],
-            "topk_ids": val_rel["topk_ids"],
-            "q_abs_ids": val_rel["q_abs_ids"],
-        }
-        del val_rel, qb_f0_v0, qb_f1_v0
 
     ep_caches: List[Dict] = []
     t_start = time.perf_counter()
@@ -825,9 +735,9 @@ def build_epoch_caches(
     elapsed = time.perf_counter() - t_start
     print(
         f"Built {len(ep_caches)} multi-view epoch caches "
-        f"(val_cache={need_val_cache}, fold_qbnorm={need_fold_qbnorm}) in {elapsed:.1f}s"
+        f"(fold_qbnorm={need_fold_qbnorm}) in {elapsed:.1f}s"
     )
-    return ep_caches, val_cache
+    return ep_caches
 
 
 def finalize_method_summary(
@@ -1156,108 +1066,6 @@ def train_old_gc_full(
     return summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, params, avg_ms
 
 
-def build_old_gc_oof(
-    args: argparse.Namespace,
-    train_split: Dict,
-    q_fold_id: torch.Tensor,
-    ep_caches: List[Dict],
-    val_cache: Dict,
-    test_cache: Dict,
-    device: torch.device,
-) -> Tuple[List[torch.Tensor], torch.Tensor]:
-    """2-fold PID-disjoint GalleryContext OOF predictions for train + fold-avg test prediction."""
-    g_raw = train_split["gallery_feats"]
-    q_m_tr = train_split["query_feats"]
-    embed_dim = int(q_m_tr.shape[1])
-    k = int(test_cache["topk_ids"].shape[1])
-
-    fold_states: List[Dict] = []
-    for f_tr in (0, 1):
-        f_val = 1 - f_tr
-        set_seed(args.seed + 100 + f_tr)
-        model = build_old_gc(
-            embed_dim=embed_dim, k=k,
-            dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
-            label_smoothing=args.label_smoothing, rerank_temperature=args.temperature,
-            rerank_alpha=0.2,
-        ).to(device)
-        optimizer, scheduler = build_old_gc_optimizer(
-            model, gc_lr=args.gc_lr, gc_lr_factor=args.gc_lr_factor,
-            gc_bias_lr_factor=args.gc_bias_lr_factor, gc_weight_decay=args.gc_weight_decay,
-            num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
-        )
-        val_mask = q_fold_id == f_val
-        val_ids = torch.nonzero(val_mask, as_tuple=False).squeeze(1)
-        val_q = q_m_tr[val_ids]
-        val_tk = val_cache["topk_ids"][val_ids]
-        val_sb = val_cache["base_topk"][val_ids]
-        val_pm = val_cache["pos_mask"][val_ids]
-
-        best_val_r1 = -1.0
-        best_ep = 0
-        best_sd = None
-        for ep_c in ep_caches:
-            ep = ep_c["epoch"]
-            g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
-            tr_mask = q_fold_id[ep_c["q_abs_ids"]] == f_tr
-            tr_loc = torch.nonzero(tr_mask, as_tuple=False).squeeze(1)
-            gen = torch.Generator(device="cpu").manual_seed(ep * 10007 + 42 + f_tr)
-            perm = tr_loc[torch.randperm(tr_loc.numel(), generator=gen)]
-
-            model.train()
-            for start in range(0, perm.numel(), args.batch_size):
-                idx = perm[start : start + args.batch_size]
-                q_b = q_m_tr[ep_c["q_abs_ids"][idx]].to(device=device, dtype=torch.float32)
-                c_b = g_ep[ep_c["topk_ids"][idx]].to(device=device, dtype=torch.float32)
-                sb_b = ep_c["base_topk"][idx].to(device=device, dtype=torch.float32)
-                pm_b = ep_c["pos_mask"][idx].to(device=device, dtype=torch.float32)
-
-                optimizer.zero_grad()
-                ret = model.training_losses_from_candidates(q_b, c_b, sb_b, pm_b)
-                ret["rank"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-            scheduler.step()
-
-            s_val, _ = predict_old_gc_scores(model, val_q, val_cache["g_v0"], val_tk, device)
-            val_r1 = topk_r1_pct(0.2 * val_sb + 0.8 * s_val, val_pm)
-            if val_r1 > best_val_r1:
-                best_val_r1 = val_r1
-                best_ep = ep
-                best_sd = {kk: vv.detach().cpu().clone() for kk, vv in model.state_dict().items()}
-
-        assert best_sd is not None
-        print(f"  [old_gc OOF fold {f_tr}->val {f_val}] best_ep={best_ep} held-out Val R@1@0.2={best_val_r1:.3f}%")
-        fold_states.append(best_sd)
-
-    m0 = build_old_gc(embed_dim=embed_dim, k=k, dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout).to(device)
-    m1 = build_old_gc(embed_dim=embed_dim, k=k, dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout).to(device)
-    m0.load_state_dict(fold_states[0], strict=True)
-    m1.load_state_dict(fold_states[1], strict=True)
-
-    s_old_oof: List[torch.Tensor] = []
-    for ep_c in ep_caches:
-        g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
-        q_abs = ep_c["q_abs_ids"]
-        qf = q_fold_id[q_abs]
-        out = torch.empty((q_abs.shape[0], k), dtype=torch.float16)
-        idx1 = torch.nonzero(qf == 1, as_tuple=False).squeeze(1)
-        idx0 = torch.nonzero(qf == 0, as_tuple=False).squeeze(1)
-        if idx1.numel() > 0:
-            s1, _ = predict_old_gc_scores(m0, q_m_tr[q_abs[idx1]], g_ep, ep_c["topk_ids"][idx1], device)
-            out[idx1] = s1.half()
-        if idx0.numel() > 0:
-            s0, _ = predict_old_gc_scores(m1, q_m_tr[q_abs[idx0]], g_ep, ep_c["topk_ids"][idx0], device)
-            out[idx0] = s0.half()
-        s_old_oof.append(out)
-
-    t0, _ = predict_old_gc_scores(m0, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device)
-    t1, _ = predict_old_gc_scores(m1, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device)
-    s_old_test_foldavg = 0.5 * (t0 + t1)
-    del m0, m1, fold_states
-    return s_old_oof, s_old_test_foldavg
-
-
 def train_rel_model(
     method_name: str,
     loss_mode: str,
@@ -1271,15 +1079,8 @@ def train_rel_model(
     exact_ranker: TopKExactRanker,
     alphas: List[float],
     device: torch.device,
-    use_ctx_query: bool = False,
-    extra_node_dim: int = 0,
-    s_old_oof: Optional[List[torch.Tensor]] = None,
-    s_old_test: Optional[torch.Tensor] = None,
-    s_old_test_foldavg: Optional[torch.Tensor] = None,
-    deployed_extra_params: int = 0,
-    deployed_extra_ms: float = 0.0,
 ) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
-    """Train B2, B2+CtxQ, or Stack(old->B2); saves best.pth, best_map.pth, best_sweep.pth."""
+    """Train B2 (EBGR) HybridRelationalReranker; saves best.pth, best_map.pth, best_sweep.pth."""
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.{method_name}.{loss_mode}")
     set_seed(args.seed)
@@ -1293,7 +1094,6 @@ def train_rel_model(
         "node_dim": 12, "edge_dim": 4, "d_model": args.d_model, "nhead": args.nhead,
         "num_layers": args.num_layers, "dropout": args.dropout, "res_scale": args.res_scale,
         "use_hybrid_semantic": True, "sem_dim": sem_dim, "sem_dropout": args.sem_dropout,
-        "extra_node_dim": extra_node_dim, "use_ctx_query": use_ctx_query, "ctx_dim": args.ctx_dim,
         "k_recip": args.k_recip, "qb_topk": args.qb_topk, "candidate_topk": int(test_cache["topk_ids"].shape[1]),
     }
     model = RelationalGraphReranker(
@@ -1301,41 +1101,25 @@ def train_rel_model(
         d_model=args.d_model, nhead=args.nhead, num_layers=args.num_layers,
         dropout=args.dropout, res_scale=args.res_scale,
         use_hybrid_semantic=True, sem_dim=sem_dim, sem_dropout=args.sem_dropout,
-        extra_node_dim=extra_node_dim,
-        use_ctx_query=use_ctx_query, ctx_dim=args.ctx_dim,
-        ctx_heads=4, ctx_dropout=0.2, ctx_rank_dropout=0.5,
     ).to(device)
     own_params = count_params(model)
-    total_params = own_params + deployed_extra_params
     optimizer, scheduler = build_rel_optimizer(
         model, lr=args.lr, weight_decay=args.weight_decay,
         sem_lr=args.sem_lr, sem_weight_decay=args.sem_weight_decay,
-        ctx_lr=args.ctx_lr, num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
+        num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
     )
 
-    extra_te = None
-    extra_te_foldavg = None
-    if extra_node_dim > 0:
-        assert s_old_oof is not None and s_old_test is not None
-        extra_te = make_old_extra_feats(s_old_test, test_cache["base_topk"])
-        if s_old_test_foldavg is not None:
-            extra_te_foldavg = make_old_extra_feats(s_old_test_foldavg, test_cache["base_topk"])
-
-    print(
-        f"\n--- [{method_name}/{loss_mode}] {baseline}/{ds_name} | "
-        f"own_params={own_params:,} total_params={total_params:,} ---"
-    )
+    print(f"\n--- [{method_name}/{loss_mode}] {baseline}/{ds_name} | params={own_params:,} ---")
     logger.info(
-        f"{method_name} loss={loss_mode} own_params={own_params:,} total_params={total_params:,} "
-        f"use_ctx_query={use_ctx_query} extra_node_dim={extra_node_dim} "
-        f"sem_lr={args.sem_lr} sem_wd={args.sem_weight_decay} ctx_lr={args.ctx_lr}"
+        f"{method_name} loss={loss_mode} params={own_params:,} "
+        f"sem_lr={args.sem_lr} sem_wd={args.sem_weight_decay}"
     )
 
     # Zero-init sanity check: epoch 0 must match exact Base
     s_ep0, _ = predict_rel_scores(
         model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-        device, extra_node_feats=extra_te,
+        device,
     )
     ep0_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_ep0, base_m, [0.0])
     ep0_dr1 = ep0_rows[0]["dR1"]
@@ -1349,16 +1133,12 @@ def train_rel_model(
     per_alpha_best = {a: {"r1": -1.0, "r1_ep": 0, "r5_at_r1": 0.0, "map": -1.0, "map_ep": 0} for a in alphas}
     ms_list: List[float] = []
 
-    for ep_idx, ep_c in enumerate(ep_caches):
+    for ep_c in ep_caches:
         ep = ep_c["epoch"]
         g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
         num_active = int(ep_c["q_abs_ids"].shape[0])
         gen = torch.Generator(device="cpu").manual_seed(ep * 10007 + 42)
         perm = torch.randperm(num_active, generator=gen)
-
-        extra_ep = None
-        if extra_node_dim > 0 and s_old_oof is not None:
-            extra_ep = make_old_extra_feats(s_old_oof[ep_idx], ep_c["base_topk"])
 
         model.train()
         loss_sum = acc_sum = delta_abs_sum = cnt = 0.0
@@ -1372,10 +1152,9 @@ def train_rel_model(
             qm_b = q_m_tr[ep_c["q_abs_ids"][idx]].to(device=device, dtype=torch.float32)
             cm_b = g_ep[ep_c["topk_ids"][idx]].to(device=device, dtype=torch.float32)
             sm_b = ep_c["s_main_tk"][idx].to(device=device, dtype=torch.float32)
-            ex_b = extra_ep[idx].to(device=device, dtype=torch.float32) if extra_ep is not None else None
 
             optimizer.zero_grad()
-            s_final, delta_s = model(nf_b, ef_b, sb_b, qm_b, cm_b, sm_b, extra_node_feats=ex_b)
+            s_final, delta_s = model(nf_b, ef_b, sb_b, qm_b, cm_b, sm_b)
             loss, acc = compute_relational_loss(
                 s_final, delta_s, pm_b, loss_mode=loss_mode,
                 temperature=args.temperature, label_smoothing=args.label_smoothing,
@@ -1394,7 +1173,7 @@ def train_rel_model(
         s_te, ms_q = predict_rel_scores(
             model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
             test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-            device, extra_node_feats=extra_te, measure_ms=True,
+            device, measure_ms=True,
         )
         ms_list.append(ms_q)
         sw_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_te, base_m, alphas)
@@ -1443,36 +1222,16 @@ def train_rel_model(
     s_best_a0, _ = predict_rel_scores(
         model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-        device, extra_node_feats=extra_te,
+        device,
     )
     sw_best_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_best_a0, base_m, alphas)
-
-    extra_info: Dict = {"own_params": own_params}
-    if extra_te_foldavg is not None:
-        s_fa, _ = predict_rel_scores(
-            model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
-            test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-            device, extra_node_feats=extra_te_foldavg,
-        )
-        fa0 = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_fa, base_m, [0.0])[0]
-        cal_line = (
-            f"Calibration check (fold-avg Stage-1 test): "
-            f"R1={fa0['R1']:.3f} ({fa0['dR1']:+.3f}) R5@R1={fa0['R5']:.3f} ({fa0['dR5']:+.3f}) mAP={fa0['mAP']:.3f} ({fa0['dmAP']:+.3f})"
-        )
-        logger.info(cal_line)
-        print(f"  {cal_line}")
-        extra_info["foldavg_cal_check"] = {
-            "R1": fa0["R1"], "dR1": fa0["dR1"],
-            "R5_at_R1": fa0["R5"], "dR5_at_R1": fa0["dR5"],
-            "mAP": fa0["mAP"], "dmAP": fa0["dmAP"],
-        }
 
     ck_mp = torch.load(run_dir / "best_map.pth", map_location=device, weights_only=False)
     model.load_state_dict(ck_mp["model"], strict=True)
     s_best_map, _ = predict_rel_scores(
         model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-        device, extra_node_feats=extra_te,
+        device,
     )
 
     ck_sw = torch.load(run_dir / "best_sweep.pth", map_location=device, weights_only=False)
@@ -1480,383 +1239,16 @@ def train_rel_model(
     s_best_sw, _ = predict_rel_scores(
         model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-        device, extra_node_feats=extra_te,
+        device,
     )
 
     own_ms = sum(ms_list) / max(1, len(ms_list))
-    total_ms = own_ms + deployed_extra_ms
     summary = finalize_method_summary(
-        method_name, baseline, ds_name, loss_mode, total_params, total_ms,
-        base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger, extra=extra_info,
+        method_name, baseline, ds_name, loss_mode, own_params, own_ms,
+        base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger,
     )
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary, s_best_a0, s_best_map, s_best_sw, own_params, own_ms
-
-
-def build_b2_oof(
-    loss_mode: str,
-    args: argparse.Namespace,
-    train_split: Dict,
-    q_fold_id: torch.Tensor,
-    ep_caches: List[Dict],
-    val_cache: Dict,
-    device: torch.device,
-) -> List[torch.Tensor]:
-    """2-fold PID-disjoint B2 OOF predictions using strictly fold-specific QB-Norm banks."""
-    g_raw = train_split["gallery_feats"]
-    q_m_tr = train_split["query_feats"]
-    sem_dim = int(q_m_tr.shape[1])
-    k = int(val_cache["topk_ids"].shape[1])
-
-    fold_states: List[Dict] = []
-    for f_tr in (0, 1):
-        f_val = 1 - f_tr
-        qb_key = f"qbnorm_fold{f_tr}"
-        nf_val_key = f"node_feats_f{f_tr}"
-        set_seed(args.seed + 200 + f_tr)
-        model = RelationalGraphReranker(
-            node_dim=12, edge_dim=4,
-            d_model=args.d_model, nhead=args.nhead, num_layers=args.num_layers,
-            dropout=args.dropout, res_scale=args.res_scale,
-            use_hybrid_semantic=True, sem_dim=sem_dim, sem_dropout=args.sem_dropout,
-        ).to(device)
-        optimizer, scheduler = build_rel_optimizer(
-            model, lr=args.lr, weight_decay=args.weight_decay,
-            sem_lr=args.sem_lr, sem_weight_decay=args.sem_weight_decay,
-            ctx_lr=args.ctx_lr, num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
-        )
-
-        val_ids = torch.nonzero(q_fold_id == f_val, as_tuple=False).squeeze(1)
-        val_nf = val_cache[nf_val_key][val_ids]
-        val_ef = val_cache["edge_feats"][val_ids]
-        val_sb = val_cache["base_topk"][val_ids]
-        val_sm = val_cache["s_main_tk"][val_ids]
-        val_tk = val_cache["topk_ids"][val_ids]
-        val_qa = val_cache["q_abs_ids"][val_ids]
-        val_pm = val_cache["pos_mask"][val_ids]
-
-        best_val_r1 = -1.0
-        best_ep = 0
-        best_sd = None
-        for ep_c in ep_caches:
-            ep = ep_c["epoch"]
-            g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
-            tr_loc = torch.nonzero(q_fold_id[ep_c["q_abs_ids"]] == f_tr, as_tuple=False).squeeze(1)
-            nf_ep = apply_fold_qbnorm_to_node_feats(
-                ep_c["node_feats"][tr_loc], ep_c["base_topk"][tr_loc],
-                ep_c["topk_ids"][tr_loc], ep_c[qb_key],
-            )
-            ef_ep = ep_c["edge_feats"][tr_loc]
-            sb_ep = ep_c["base_topk"][tr_loc]
-            pm_ep = ep_c["pos_mask"][tr_loc]
-            sm_ep = ep_c["s_main_tk"][tr_loc]
-            qa_ep = ep_c["q_abs_ids"][tr_loc]
-            tk_ep = ep_c["topk_ids"][tr_loc]
-
-            gen = torch.Generator(device="cpu").manual_seed(ep * 10007 + 42 + f_tr)
-            perm = torch.randperm(tr_loc.numel(), generator=gen)
-
-            model.train()
-            for start in range(0, perm.numel(), args.batch_size):
-                idx = perm[start : start + args.batch_size]
-                nf_b = nf_ep[idx].to(device=device, dtype=torch.float32)
-                ef_b = ef_ep[idx].to(device=device, dtype=torch.float32)
-                sb_b = sb_ep[idx].to(device=device, dtype=torch.float32)
-                pm_b = pm_ep[idx].to(device=device, dtype=torch.float32)
-                qm_b = q_m_tr[qa_ep[idx]].to(device=device, dtype=torch.float32)
-                cm_b = g_ep[tk_ep[idx]].to(device=device, dtype=torch.float32)
-                sm_b = sm_ep[idx].to(device=device, dtype=torch.float32)
-
-                optimizer.zero_grad()
-                s_final, delta_s = model(nf_b, ef_b, sb_b, qm_b, cm_b, sm_b)
-                loss, _ = compute_relational_loss(
-                    s_final, delta_s, pm_b, loss_mode=loss_mode,
-                    temperature=args.temperature, label_smoothing=args.label_smoothing,
-                    reg_weight=args.reg_weight,
-                )
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-            scheduler.step()
-
-            s_val, _ = predict_rel_scores(
-                model, val_nf, val_ef, val_sb, q_m_tr, val_cache["g_v0"], val_sm, val_tk,
-                device, q_abs_ids=val_qa,
-            )
-            val_r1 = topk_r1_pct(s_val, val_pm)
-            if val_r1 > best_val_r1:
-                best_val_r1 = val_r1
-                best_ep = ep
-                best_sd = {kk: vv.detach().cpu().clone() for kk, vv in model.state_dict().items()}
-
-        assert best_sd is not None
-        print(f"  [b2/{loss_mode} OOF fold {f_tr}->val {f_val}] best_ep={best_ep} held-out Val R@1@0.0={best_val_r1:.3f}%")
-        fold_states.append(best_sd)
-
-    m0 = RelationalGraphReranker(
-        node_dim=12, edge_dim=4, d_model=args.d_model, nhead=args.nhead, num_layers=args.num_layers,
-        dropout=args.dropout, res_scale=args.res_scale, use_hybrid_semantic=True, sem_dim=sem_dim,
-        sem_dropout=args.sem_dropout,
-    ).to(device)
-    m1 = RelationalGraphReranker(
-        node_dim=12, edge_dim=4, d_model=args.d_model, nhead=args.nhead, num_layers=args.num_layers,
-        dropout=args.dropout, res_scale=args.res_scale, use_hybrid_semantic=True, sem_dim=sem_dim,
-        sem_dropout=args.sem_dropout,
-    ).to(device)
-    m0.load_state_dict(fold_states[0], strict=True)
-    m1.load_state_dict(fold_states[1], strict=True)
-
-    s_b2_oof: List[torch.Tensor] = []
-    for ep_c in ep_caches:
-        g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
-        q_abs = ep_c["q_abs_ids"]
-        qf = q_fold_id[q_abs]
-        out = torch.empty((q_abs.shape[0], k), dtype=torch.float16)
-
-        idx1 = torch.nonzero(qf == 1, as_tuple=False).squeeze(1)
-        if idx1.numel() > 0:
-            nf1 = apply_fold_qbnorm_to_node_feats(
-                ep_c["node_feats"][idx1], ep_c["base_topk"][idx1],
-                ep_c["topk_ids"][idx1], ep_c["qbnorm_fold0"],
-            )
-            s1, _ = predict_rel_scores(
-                m0, nf1, ep_c["edge_feats"][idx1], ep_c["base_topk"][idx1],
-                q_m_tr, g_ep, ep_c["s_main_tk"][idx1], ep_c["topk_ids"][idx1],
-                device, q_abs_ids=q_abs[idx1],
-            )
-            out[idx1] = s1.half()
-
-        idx0 = torch.nonzero(qf == 0, as_tuple=False).squeeze(1)
-        if idx0.numel() > 0:
-            nf0 = apply_fold_qbnorm_to_node_feats(
-                ep_c["node_feats"][idx0], ep_c["base_topk"][idx0],
-                ep_c["topk_ids"][idx0], ep_c["qbnorm_fold1"],
-            )
-            s0, _ = predict_rel_scores(
-                m1, nf0, ep_c["edge_feats"][idx0], ep_c["base_topk"][idx0],
-                q_m_tr, g_ep, ep_c["s_main_tk"][idx0], ep_c["topk_ids"][idx0],
-                device, q_abs_ids=q_abs[idx0],
-            )
-            out[idx0] = s0.half()
-        s_b2_oof.append(out)
-
-    del m0, m1, fold_states
-    return s_b2_oof
-
-
-def train_stack_b2_to_old(
-    loss_mode: str,
-    args: argparse.Namespace,
-    baseline: str,
-    ds_name: str,
-    run_dir: Path,
-    train_split: Dict,
-    ep_caches: List[Dict],
-    test_cache: Dict,
-    exact_ranker: TopKExactRanker,
-    s_b2_oof: List[torch.Tensor],
-    s_b2_test: torch.Tensor,
-    b2_a0_r1: float,
-    b2_params: int,
-    b2_ms: float,
-    alphas: List[float],
-    device: torch.device,
-) -> Dict:
-    """Stack(B2 -> GalleryContext): 2-way alpha*s_b2+(1-alpha)*s_ctx2 + 3-way simplex (w_base,w_b2,w_ctx2)."""
-    run_dir.mkdir(parents=True, exist_ok=True)
-    logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.stack_b2_to_old.{loss_mode}")
-    set_seed(args.seed)
-
-    g_raw = train_split["gallery_feats"]
-    q_m_tr = train_split["query_feats"]
-    embed_dim = int(q_m_tr.shape[1])
-    k = int(test_cache["topk_ids"].shape[1])
-    base_m = test_cache["base_metrics"]
-
-    # Reorder test Top-K candidates by descending B2 score so Stage-2 rank_embed sees B2's order
-    order_te = s_b2_test.argsort(dim=1, descending=True)
-    topk_ids_b2 = test_cache["topk_ids"].to(device="cpu").gather(1, order_te)
-    s_b2_ord = s_b2_test.gather(1, order_te)
-    s_base_ord = test_cache["base_topk"].to(device="cpu").gather(1, order_te)
-    pos_b2_ord = exact_ranker.base_topk_pos.gather(1, order_te.to(device=exact_ranker.dev))
-
-    gc_cfg = {
-        "embed_dim": embed_dim, "candidate_topk": k, "memory_layers": 1,
-        "dropout": args.gc_dropout, "rank_embed_dropout": args.gc_rank_dropout,
-        "label_smoothing": args.label_smoothing, "rerank_temperature": args.temperature,
-        "feat_noise": 0.0, "use_type_embed": True, "use_rank_embed": True, "use_transformer": True,
-        "stage1": "b2", "stage1_loss": loss_mode,
-    }
-    model = build_old_gc(
-        embed_dim=embed_dim, k=k,
-        dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
-        label_smoothing=args.label_smoothing, rerank_temperature=args.temperature,
-        rerank_alpha=0.2,
-    ).to(device)
-    own_params = count_params(model)
-    total_params = own_params + b2_params
-    optimizer, scheduler = build_old_gc_optimizer(
-        model, gc_lr=args.gc_lr, gc_lr_factor=args.gc_lr_factor,
-        gc_bias_lr_factor=args.gc_bias_lr_factor, gc_weight_decay=args.gc_weight_decay,
-        num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
-    )
-    print(
-        f"\n--- [stack_b2_to_old/{loss_mode}] {baseline}/{ds_name} | "
-        f"own_params={own_params:,} total_params={total_params:,} ---"
-    )
-    logger.info(
-        f"stack_b2_to_old loss={loss_mode} own_params={own_params:,} total_params={total_params:,} "
-        f"gc_lr={args.gc_lr}*{args.gc_lr_factor}"
-    )
-
-    best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
-    best_sw_r1 = -1.0
-    best_sw_map = -1.0
-    per_alpha_best = {a: {"r1": -1.0, "r1_ep": 0, "r5_at_r1": 0.0, "map": -1.0, "map_ep": 0} for a in alphas}
-    ms_list: List[float] = []
-    verified_a1 = False
-
-    for ep_idx, ep_c in enumerate(ep_caches):
-        ep = ep_c["epoch"]
-        g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
-        s_b2_ep = s_b2_oof[ep_idx].float()
-        order_ep = s_b2_ep.argsort(dim=1, descending=True)
-        c_ids_ord = ep_c["topk_ids"].gather(1, order_ep)
-        sb_ord = s_b2_ep.gather(1, order_ep)
-        pm_ord = ep_c["pos_mask"].gather(1, order_ep)
-
-        num_active = int(ep_c["q_abs_ids"].shape[0])
-        gen = torch.Generator(device="cpu").manual_seed(ep * 10007 + 42)
-        perm = torch.randperm(num_active, generator=gen)
-
-        model.train()
-        loss_sum = acc_sum = cnt = 0.0
-        for start in range(0, num_active, args.batch_size):
-            idx = perm[start : start + args.batch_size]
-            bs = int(idx.numel())
-            q_b = q_m_tr[ep_c["q_abs_ids"][idx]].to(device=device, dtype=torch.float32)
-            c_b = g_ep[c_ids_ord[idx]].to(device=device, dtype=torch.float32)
-            sb_b = sb_ord[idx].to(device=device, dtype=torch.float32)
-            pm_b = pm_ord[idx].to(device=device, dtype=torch.float32)
-
-            optimizer.zero_grad()
-            ret = model.training_losses_from_candidates(q_b, c_b, sb_b, pm_b)
-            loss = ret["rank"]
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-
-            loss_sum += float(loss.detach().item()) * bs
-            acc_sum += float(ret["ctx_acc"].detach().item()) * bs
-            cnt += bs
-        scheduler.step()
-
-        s_ctx2, ms_q = predict_old_gc_scores(
-            model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device, measure_ms=True
-        )
-        ms_list.append(ms_q)
-        sw_rows = evaluate_topk_sweep(
-            exact_ranker, s_b2_ord, s_ctx2, base_m, alphas, cand_pos_mask=pos_b2_ord
-        )
-        if not verified_a1:
-            r10_row = row_for_alpha(sw_rows, 1.0)
-            diff_a1 = abs(r10_row["R1"] - b2_a0_r1)
-            logger.info(f"Anchor check (alpha=1.0 vs B2 best a=0): R1={r10_row['R1']:.3f} vs {b2_a0_r1:.3f} (diff={diff_a1:.4f})")
-            print(f"  Anchor check (alpha=1.0 == B2): R1={r10_row['R1']:.3f} vs {b2_a0_r1:.3f} (diff={diff_a1:.4f})")
-            verified_a1 = True
-
-        r0 = row_for_alpha(sw_rows, 0.0)
-        r02 = row_for_alpha(sw_rows, 0.2)
-        r05 = row_for_alpha(sw_rows, 0.5)
-        logger.info(
-            f"Ep {ep:02d}/{args.num_epoch} ({ep_c['view_tag']}) | loss={loss_sum/cnt:.4f} acc={acc_sum/cnt:.4f} ms/q={ms_q:.3f}\n"
-            + str(make_eval_table(
-                base_m,
-                (r0["R1"], r0["R5"], r0["R10"], r0["mAP"], r0["mINP"]),
-                (r05["R1"], r05["R5"], r05["R10"], r05["mAP"], r05["mINP"]),
-            ))
-            + "\n" + str(make_sweep_table(sw_rows))
-        )
-        for row in sw_rows:
-            st = per_alpha_best[row["alpha"]]
-            if row["R1"] > st["r1"]:
-                st["r1"] = row["R1"]; st["r1_ep"] = ep; st["r5_at_r1"] = row["R5"]
-            if row["mAP"] > st["map"]:
-                st["map"] = row["mAP"]; st["map_ep"] = ep
-
-        if r0["R1"] > best_a0["R1"]:
-            best_a0["R1"] = r0["R1"]; best_a0["R1_ep"] = ep; best_a0["R5_at_R1"] = r0["R5"]
-            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best.pth")
-        if r0["mAP"] > best_a0["mAP"]:
-            best_a0["mAP"] = r0["mAP"]; best_a0["mAP_ep"] = ep
-
-        ep_sw_best = max(sw_rows, key=lambda r: (r["R1"], r["mAP"]))
-        if ep_sw_best["R1"] > best_sw_r1:
-            best_sw_r1 = ep_sw_best["R1"]
-            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best_sweep.pth")
-        ep_map_best = max(sw_rows, key=lambda r: (r["mAP"], r["R1"]))
-        if ep_map_best["mAP"] > best_sw_map:
-            best_sw_map = ep_map_best["mAP"]
-            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best_map.pth")
-
-        print(
-            f"  Ep {ep:02d} | loss={loss_sum/cnt:.4f} | a=0: R1={r0['R1']:.3f}({r0['dR1']:+.2f}) "
-            f"| a=0.2: R1={r02['R1']:.3f}({r02['dR1']:+.2f}) mAP={ep_map_best['mAP']:.3f} "
-            f"| sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
-        )
-
-    total_ms = (sum(ms_list) / max(1, len(ms_list))) + b2_ms
-
-    ck = torch.load(run_dir / "best.pth", map_location=device, weights_only=False)
-    model.load_state_dict(ck["model"], strict=True)
-    s_ctx2_best, _ = predict_old_gc_scores(
-        model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device
-    )
-    sw_best_rows = evaluate_topk_sweep(
-        exact_ranker, s_b2_ord, s_ctx2_best, base_m, alphas, cand_pos_mask=pos_b2_ord
-    )
-    sim3_r1 = evaluate_ensemble_scores(
-        exact_ranker, s_base_ord, s_b2_ord, s_ctx2_best, base_m,
-        params=total_params, ms_per_q=total_ms, step=0.1, cand_pos_mask=pos_b2_ord,
-    )
-
-    ck_mp = torch.load(run_dir / "best_map.pth", map_location=device, weights_only=False)
-    model.load_state_dict(ck_mp["model"], strict=True)
-    s_ctx2_map, _ = predict_old_gc_scores(
-        model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device
-    )
-    sim3_map = evaluate_ensemble_scores(
-        exact_ranker, s_base_ord, s_b2_ord, s_ctx2_map, base_m,
-        params=total_params, ms_per_q=total_ms, step=0.1, cand_pos_mask=pos_b2_ord,
-    )
-
-    logger.info(
-        "3-way simplex (w_base, w_b2, w_ctx2) on best.pth:\n"
-        + str(make_simplex_table(sim3_r1["all_rows"], top_n=10))
-    )
-    logger.info(
-        "3-way simplex (w_base, w_b2, w_ctx2) on best_map.pth:\n"
-        + str(make_simplex_table(sim3_map["all_rows"], top_n=10))
-    )
-    s3r = sim3_r1["sweep_per_ep"]
-    s3m = sim3_map["sweep_per_ep"]
-    print(
-        f"  [stack_b2_to_old 3-way] w={s3r['w_r1']}: R1={s3r['R1']:.3f}({s3r['dR1']:+.3f}) "
-        f"R5@R1={s3r['R5_at_R1']:.3f}({s3r['dR5_at_R1']:+.3f}) | best_map.pth mAP={s3m['mAP']:.3f}({s3m['dmAP']:+.3f})"
-    )
-
-    summary = finalize_method_summary(
-        "stack_b2_to_old", baseline, ds_name, loss_mode, total_params, total_ms,
-        base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger,
-        extra={
-            "own_params": own_params,
-            "blend_anchor": "s_b2_test_a0",
-            "simplex_3way_r1": _compact_ens_dict(sim3_r1),
-            "simplex_3way_map": _compact_ens_dict(sim3_map),
-        },
-    )
-    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
 
 
 def build_disjoint_val_fold_caches(
@@ -2050,7 +1442,7 @@ def build_hcr_oof_scores(
         optimizer, scheduler = build_rel_optimizer(
             model, lr=args.lr, weight_decay=args.weight_decay,
             sem_lr=args.sem_lr, sem_weight_decay=args.sem_weight_decay,
-            ctx_lr=args.ctx_lr, num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
+            num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
         )
 
         best_r1_key = (-1.0, -1.0)
@@ -2529,15 +1921,9 @@ def train_and_eval_adaptive_gate(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark HCR-Rerank (old_gc + b2 + ensemble_parallel) fusion.")
+    p = argparse.ArgumentParser(description="Train and evaluate HCR-Rerank (CST + EBGR + Fusion).")
     p.add_argument("--embeddings_file", required=True)
     p.add_argument("--output_dir", default="/kaggle/working/exp-hcr-fusion")
-    p.add_argument(
-        "--methods",
-        nargs="+",
-        default=["old_gc", "b2", "ensemble_parallel"],
-        choices=ALL_METHODS,
-    )
     p.add_argument("--losses", nargs="+", default=["ce_mil"], choices=["ce", "ce_mil"])
     p.add_argument("--fusion_calibrations", nargs="+", default=["raw", "zscore"], choices=["raw", "zscore"])
     p.add_argument("--no_oof_fusion", action="store_true")
@@ -2572,8 +1958,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sem_lr", type=float, default=4e-5)
     p.add_argument("--sem_weight_decay", type=float, default=2e-2)
     p.add_argument("--sem_dropout", type=float, default=0.3)
-    p.add_argument("--ctx_dim", type=int, default=64)
-    p.add_argument("--ctx_lr", type=float, default=2e-4)
 
     p.add_argument("--gc_lr", type=float, default=4e-5)
     p.add_argument("--gc_lr_factor", type=float, default=5.0)
@@ -2592,9 +1976,8 @@ def parse_args() -> argparse.Namespace:
 
 def _already_done(
     summary_path: Path,
-    methods: set[str],
     losses: List[str],
-    require_oof_fusion: bool = False,
+    require_oof_fusion: bool = True,
 ) -> bool:
     if not summary_path.is_file():
         return False
@@ -2602,32 +1985,23 @@ def _already_done(
         data = json.loads(summary_path.read_text(encoding="utf-8"))
     except Exception:
         return False
-    if "old_gc" in methods and "old_gc" not in data:
+    if "old_gc" not in data:
         return False
     per_loss = data.get("losses", {})
-    req_loss_methods = [m for m in methods if m != "old_gc"]
     for lm in losses:
         if lm not in per_loss:
             return False
-        for m in req_loss_methods:
+        for m in ("b2", "ensemble_parallel"):
             if m not in per_loss[lm]:
                 return False
-        if require_oof_fusion and "ensemble_parallel" in methods:
-            if "hcr_fusion" not in per_loss[lm]["ensemble_parallel"]:
-                return False
+        if require_oof_fusion and "hcr_fusion" not in per_loss[lm]["ensemble_parallel"]:
+            return False
     return True
 
 
 def main() -> None:
     args = parse_args()
-    methods = set(args.methods)
-    need_old = bool(methods & {"old_gc", "ensemble_parallel", "stack_old_to_b2"})
-    need_b2 = bool(methods & {"b2", "ensemble_parallel", "stack_b2_to_old"})
-    need_old_oof = "stack_old_to_b2" in methods
-    need_b2_oof = "stack_b2_to_old" in methods
-    need_hcr_oof = ("ensemble_parallel" in methods) and (not args.no_oof_fusion)
-    need_val_cache = need_old_oof or need_b2_oof
-    need_fold_qbnorm = need_b2_oof or need_hcr_oof
+    need_hcr_oof = not args.no_oof_fusion
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -2641,8 +2015,8 @@ def main() -> None:
     ds_name = str(bundle.get("dataset_name", "unknown"))
     group_dir = Path(args.output_dir) / f"{baseline}_{ds_name}"
     summary_path = group_dir / "combo_summary.json"
-    if args.skip_existing and _already_done(summary_path, methods, args.losses, require_oof_fusion=need_hcr_oof):
-        print(f"[SKIP] {summary_path} already covers methods={sorted(methods)} losses={args.losses}")
+    if args.skip_existing and _already_done(summary_path, args.losses, require_oof_fusion=need_hcr_oof):
+        print(f"[SKIP] {summary_path} already covers HCR-Rerank losses={args.losses}")
         return
 
     aux_weight = float(bundle.get("aux_weight", 0.0))
@@ -2655,7 +2029,7 @@ def main() -> None:
     k = min(args.candidate_topk, int(test_split["gallery_feats"].shape[0]))
 
     print("\n====================================================================")
-    print(f"Running {sorted(methods)} | {baseline} on {ds_name} (losses={args.losses})")
+    print(f"Running HCR-Rerank (CST + EBGR + Fusion) | {baseline} on {ds_name} (losses={args.losses})")
     print("====================================================================")
 
     # Prepare TEST cache & exact tail-invariant ranker ONCE (frees 1.58GB base_sim on ICFG-PEDES)
@@ -2733,10 +2107,9 @@ def main() -> None:
     n1 = int((q_fold_id == 1).sum().item())
     print(f"2-fold PID-disjoint split: fold0={n0} queries, fold1={n1} queries")
 
-    ep_caches, val_cache = build_epoch_caches(
+    ep_caches = build_epoch_caches(
         train_split, q_fold_id, aux_weight, k, args, device,
-        need_val_cache=need_val_cache,
-        need_fold_qbnorm=need_fold_qbnorm,
+        need_fold_qbnorm=need_hcr_oof,
     )
 
     val_folds = None
@@ -2745,248 +2118,191 @@ def main() -> None:
             train_split, q_fold_id, aux_weight, k, args, device
         )
 
-    old_summary = None
-    s_old_test_a02 = s_old_test_map = s_old_test_sweep = None
-    old_params = 0
-    old_ms = 0.0
-    if need_old:
-        ext_r1, ext_map = _resolve_external_old_gc_ckpts(args.old_gc_ckpt_dir, baseline, ds_name)
-        if ext_r1 is not None:
-            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = load_external_old_gc(
-                args, baseline, ds_name, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
-                r1_ckpt=ext_r1, map_ckpt=ext_map,
-            )
-        else:
-            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
-                args, baseline, ds_name, group_dir / "old_gc", train_split, ep_caches, test_cache, exact_ranker, alphas, device
-            )
-
-    s_old_oof = s_old_test_foldavg = None
-    if need_old_oof:
-        assert val_cache is not None
-        print(f"\n--- Building 2-fold PID-disjoint OOF for old_gc ({baseline}/{ds_name}) ---")
-        s_old_oof, s_old_test_foldavg = build_old_gc_oof(
-            args, train_split, q_fold_id, ep_caches, val_cache, test_cache, device
+    ext_r1, ext_map = _resolve_external_old_gc_ckpts(args.old_gc_ckpt_dir, baseline, ds_name)
+    if ext_r1 is not None:
+        old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = load_external_old_gc(
+            args, baseline, ds_name, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
+            r1_ckpt=ext_r1, map_ckpt=ext_map,
+        )
+    else:
+        old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
+            args, baseline, ds_name, group_dir / "old_gc", train_split, ep_caches, test_cache, exact_ranker, alphas, device
         )
 
     by_loss: Dict[str, Dict] = {}
     for loss_mode in args.losses:
         loss_out: Dict[str, Dict] = {}
-        b2_summary = None
-        s_b2_test_a0 = s_b2_test_map = s_b2_test_sweep = None
-        b2_params = 0
-        b2_ms = 0.0
+        b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
+            "b2", loss_mode, args, baseline, ds_name, group_dir / f"b2_{loss_mode}",
+            train_split, ep_caches, test_cache, exact_ranker, alphas, device,
+        )
+        loss_out["b2"] = b2_summary
 
-        if need_b2:
-            b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
-                "b2", loss_mode, args, baseline, ds_name, group_dir / f"b2_{loss_mode}",
-                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
-            )
-            if "b2" in methods:
-                loss_out["b2"] = b2_summary
+        ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
+        ens_dir.mkdir(parents=True, exist_ok=True)
 
-        if "b2_ctxq" in methods:
-            ctxq_summary, _, _, _, _, _ = train_rel_model(
-                "b2_ctxq", loss_mode, args, baseline, ds_name, group_dir / f"b2_ctxq_{loss_mode}",
-                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
-                use_ctx_query=True,
-            )
-            loss_out["b2_ctxq"] = ctxq_summary
+        ens_r1 = evaluate_ensemble_scores(
+            exact_ranker, test_cache["base_topk"], s_old_test_a02, s_b2_test_a0,
+            base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
+        )
+        ens_map = evaluate_ensemble_scores(
+            exact_ranker, test_cache["base_topk"], s_old_test_map, s_b2_test_map,
+            base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
+        )
+        ens_sw = evaluate_ensemble_scores(
+            exact_ranker, test_cache["base_topk"], s_old_test_sweep, s_b2_test_sweep,
+            base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
+        )
 
-        if "ensemble_parallel" in methods:
-            assert s_old_test_a02 is not None and s_old_test_map is not None and s_old_test_sweep is not None
-            assert s_b2_test_a0 is not None and s_b2_test_map is not None and s_b2_test_sweep is not None
-            ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
-            ens_dir.mkdir(parents=True, exist_ok=True)
-
-            ens_r1 = evaluate_ensemble_scores(
-                exact_ranker, test_cache["base_topk"], s_old_test_a02, s_b2_test_a0,
-                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
-            )
-            ens_map = evaluate_ensemble_scores(
-                exact_ranker, test_cache["base_topk"], s_old_test_map, s_b2_test_map,
-                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
-            )
-            ens_sw = evaluate_ensemble_scores(
-                exact_ranker, test_cache["base_topk"], s_old_test_sweep, s_b2_test_sweep,
-                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1, score_mode="raw",
+        hcr_oof = None
+        if need_hcr_oof:
+            assert val_folds is not None
+            print(f"\n--- Building PID+gallery disjoint 2-fold OOF for HCR-Rerank ({baseline}/{ds_name}, {loss_mode}) ---")
+            hcr_oof = build_hcr_oof_scores(
+                loss_mode, args, train_split, q_fold_id, ep_caches, val_folds, device
             )
 
-            hcr_oof = None
-            if need_hcr_oof:
-                assert val_folds is not None
-                print(f"\n--- Building PID+gallery disjoint 2-fold OOF for HCR-Rerank ({baseline}/{ds_name}, {loss_mode}) ---")
-                hcr_oof = build_hcr_oof_scores(
-                    loss_mode, args, train_split, q_fold_id, ep_caches, val_folds, device
+        hcr_fusion: Dict[str, Dict] = {}
+        for cal in args.fusion_calibrations:
+            cal_block: Dict[str, Dict] = {}
+            pair_specs = [
+                (
+                    "r1_pair",
+                    s_old_test_a02,
+                    s_b2_test_a0,
+                    hcr_oof["s_old_r1"] if hcr_oof is not None else None,
+                    hcr_oof["s_b2_r1"] if hcr_oof is not None else None,
+                    "R1",
+                    ens_r1 if cal == "raw" else None,
+                ),
+                (
+                    "map_pair",
+                    s_old_test_map,
+                    s_b2_test_map,
+                    hcr_oof["s_old_map"] if hcr_oof is not None else None,
+                    hcr_oof["s_b2_map"] if hcr_oof is not None else None,
+                    "mAP",
+                    ens_map if cal == "raw" else None,
+                ),
+            ]
+            for pair_tag, so_te, sb_te, so_oof, sb_oof, target_m, cached_ens in pair_specs:
+                ens_obj = cached_ens if cached_ens is not None else evaluate_ensemble_scores(
+                    exact_ranker, test_cache["base_topk"], so_te, sb_te,
+                    base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms,
+                    step=0.1, score_mode=cal,
                 )
-
-            hcr_fusion: Dict[str, Dict] = {}
-            for cal in args.fusion_calibrations:
-                cal_block: Dict[str, Dict] = {}
-                pair_specs = [
-                    (
-                        "r1_pair",
-                        s_old_test_a02,
-                        s_b2_test_a0,
-                        hcr_oof["s_old_r1"] if hcr_oof is not None else None,
-                        hcr_oof["s_b2_r1"] if hcr_oof is not None else None,
-                        "R1",
-                        ens_r1 if cal == "raw" else None,
-                    ),
-                    (
-                        "map_pair",
-                        s_old_test_map,
-                        s_b2_test_map,
-                        hcr_oof["s_old_map"] if hcr_oof is not None else None,
-                        hcr_oof["s_b2_map"] if hcr_oof is not None else None,
-                        "mAP",
-                        ens_map if cal == "raw" else None,
-                    ),
-                ]
-                for pair_tag, so_te, sb_te, so_oof, sb_oof, target_m, cached_ens in pair_specs:
-                    ens_obj = cached_ens if cached_ens is not None else evaluate_ensemble_scores(
-                        exact_ranker, test_cache["base_topk"], so_te, sb_te,
-                        base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms,
-                        step=0.1, score_mode=cal,
+                pair_out: Dict = {
+                    "fixed_3way": ens_obj["blend_fixed_3way"],
+                    "blend_50_50": ens_obj["blend_50_50"],
+                    "oracle_2m": ens_obj["rerank_a0"],
+                    "oracle_3m": ens_obj["sweep_per_ep"],
+                    "simplex_66": _round_simplex_rows(ens_obj["all_rows"]),
+                }
+                if hcr_oof is not None and so_oof is not None and sb_oof is not None:
+                    oof_sel = select_oof_simplex_weights(
+                        hcr_oof["s_base"], so_oof, sb_oof,
+                        hcr_oof["pos_mask"], hcr_oof["num_rel"],
+                        test_cache["base_topk"], so_te, sb_te,
+                        exact_ranker, base_m,
+                        score_mode=cal, target_metric=target_m, step=0.1,
                     )
-                    pair_out: Dict = {
-                        "fixed_3way": ens_obj["blend_fixed_3way"],
-                        "blend_50_50": ens_obj["blend_50_50"],
-                        "oracle_2m": ens_obj["rerank_a0"],
-                        "oracle_3m": ens_obj["sweep_per_ep"],
-                        "simplex_66": _round_simplex_rows(ens_obj["all_rows"]),
-                    }
-                    if hcr_oof is not None and so_oof is not None and sb_oof is not None:
-                        oof_sel = select_oof_simplex_weights(
-                            hcr_oof["s_base"], so_oof, sb_oof,
-                            hcr_oof["pos_mask"], hcr_oof["num_rel"],
-                            test_cache["base_topk"], so_te, sb_te,
-                            exact_ranker, base_m,
-                            score_mode=cal, target_metric=target_m, step=0.1,
-                        )
-                        pair_out["oof_selected"] = oof_sel
-                        gate_ckpt = ens_dir / f"adaptive_gate_{pair_tag}_{cal}.pth"
-                        prior_w = tuple(float(x) for x in oof_sel["weights"])
-                        gate_single, gate_cv_ens = train_and_eval_adaptive_gate(
-                            pair_tag=pair_tag,
-                            score_mode=cal,
-                            target_metric=target_m,
-                            prior_weights=prior_w,
-                            oof_fold_id=hcr_oof["oof_fold_id"],
-                            s_base_oof=hcr_oof["s_base"],
-                            s_old_oof=so_oof,
-                            s_b2_oof=sb_oof,
-                            pos_mask_oof=hcr_oof["pos_mask"],
-                            num_rel_oof=hcr_oof["num_rel"],
-                            s_base_te=test_cache["base_topk"],
-                            s_old_te=so_te,
-                            s_b2_te=sb_te,
-                            exact_ranker=exact_ranker,
-                            base_m=base_m,
-                            args=args,
-                            baseline=baseline,
-                            ds_name=ds_name,
-                            save_path=gate_ckpt,
-                            device=device,
-                        )
-                        pair_out["adaptive_gate"] = gate_single
-                        pair_out["adaptive_gate_cv_ens"] = gate_cv_ens
-                        print(
-                            f"  [HCR {cal:6s} | {pair_tag:8s}] "
-                            f"fixed={pair_out['fixed_3way']['R1']:.3f}({pair_out['fixed_3way']['dR1']:+.2f}) "
-                            f"mAP={pair_out['fixed_3way']['mAP']:.3f} | "
-                            f"OOF{oof_sel['weights']} R1={oof_sel['R1']:.3f}({oof_sel['dR1']:+.2f}) mAP={oof_sel['mAP']:.3f} | "
-                            f"Gate(ep={gate_single['best_ep_cv']}, b={gate_single['mean_beta']:.2f}) "
-                            f"R1={gate_single['R1']:.3f}({gate_single['dR1']:+.2f}) mAP={gate_single['mAP']:.3f}"
-                        )
-                    cal_block[pair_tag] = pair_out
-                hcr_fusion[cal] = cal_block
+                    pair_out["oof_selected"] = oof_sel
+                    gate_ckpt = ens_dir / f"adaptive_gate_{pair_tag}_{cal}.pth"
+                    prior_w = tuple(float(x) for x in oof_sel["weights"])
+                    gate_single, gate_cv_ens = train_and_eval_adaptive_gate(
+                        pair_tag=pair_tag,
+                        score_mode=cal,
+                        target_metric=target_m,
+                        prior_weights=prior_w,
+                        oof_fold_id=hcr_oof["oof_fold_id"],
+                        s_base_oof=hcr_oof["s_base"],
+                        s_old_oof=so_oof,
+                        s_b2_oof=sb_oof,
+                        pos_mask_oof=hcr_oof["pos_mask"],
+                        num_rel_oof=hcr_oof["num_rel"],
+                        s_base_te=test_cache["base_topk"],
+                        s_old_te=so_te,
+                        s_b2_te=sb_te,
+                        exact_ranker=exact_ranker,
+                        base_m=base_m,
+                        args=args,
+                        baseline=baseline,
+                        ds_name=ds_name,
+                        save_path=gate_ckpt,
+                        device=device,
+                    )
+                    pair_out["adaptive_gate"] = gate_single
+                    pair_out["adaptive_gate_cv_ens"] = gate_cv_ens
+                    print(
+                        f"  [HCR {cal:6s} | {pair_tag:8s}] "
+                        f"fixed={pair_out['fixed_3way']['R1']:.3f}({pair_out['fixed_3way']['dR1']:+.2f}) "
+                        f"mAP={pair_out['fixed_3way']['mAP']:.3f} | "
+                        f"OOF{oof_sel['weights']} R1={oof_sel['R1']:.3f}({oof_sel['dR1']:+.2f}) mAP={oof_sel['mAP']:.3f} | "
+                        f"Gate(ep={gate_single['best_ep_cv']}, b={gate_single['mean_beta']:.2f}) "
+                        f"R1={gate_single['R1']:.3f}({gate_single['dR1']:+.2f}) mAP={gate_single['mAP']:.3f}"
+                    )
+                cal_block[pair_tag] = pair_out
+            hcr_fusion[cal] = cal_block
 
-            ens_summary: Dict = {
-                "method": "ensemble_parallel",
-                "loss_mode": loss_mode,
-                "params": ens_r1["params"],
-                "ms_per_q": ens_r1["ms_per_q"],
-                "rerank_a0": ens_r1["rerank_a0"],
-                "blend_50_50": ens_r1["blend_50_50"],
-                "blend_fixed_3way": ens_r1["blend_fixed_3way"],
-                "sweep_per_ep": ens_r1["sweep_per_ep"],
-                "simplex_66": _round_simplex_rows(ens_r1["all_rows"]),
-                "map_ckpt_pair": _compact_ens_dict(ens_map, include_simplex=True),
-                "sweep_ckpt_pair": _compact_ens_dict(ens_sw, include_simplex=True),
-                "hcr_fusion": hcr_fusion,
-            }
-            if hcr_oof is not None:
-                ens_summary["oof_stats"] = hcr_oof["oof_stats"]
-                del hcr_oof
+        ens_summary: Dict = {
+            "method": "ensemble_parallel",
+            "loss_mode": loss_mode,
+            "params": ens_r1["params"],
+            "ms_per_q": ens_r1["ms_per_q"],
+            "rerank_a0": ens_r1["rerank_a0"],
+            "blend_50_50": ens_r1["blend_50_50"],
+            "blend_fixed_3way": ens_r1["blend_fixed_3way"],
+            "sweep_per_ep": ens_r1["sweep_per_ep"],
+            "simplex_66": _round_simplex_rows(ens_r1["all_rows"]),
+            "map_ckpt_pair": _compact_ens_dict(ens_map, include_simplex=True),
+            "sweep_ckpt_pair": _compact_ens_dict(ens_sw, include_simplex=True),
+            "hcr_fusion": hcr_fusion,
+        }
+        if hcr_oof is not None:
+            ens_summary["oof_stats"] = hcr_oof["oof_stats"]
+            del hcr_oof
 
-            formatted_log = format_hcr_log_text(
-                baseline=baseline,
-                ds_name=ds_name,
-                loss_mode=loss_mode,
-                base_m=base_m,
-                old_summary=old_summary,
-                b2_summary=b2_summary,
-                ens_summary=ens_summary,
-                fusion_calibrations=args.fusion_calibrations,
-            )
-            (ens_dir / "train_log.txt").write_text(formatted_log, encoding="utf-8")
-            flat_log_dir = Path(args.output_dir) / "formatted_logs"
-            flat_log_dir.mkdir(parents=True, exist_ok=True)
-            flat_log_path = flat_log_dir / f"{baseline}_{ds_name}_{loss_mode}_hcr_log.txt"
-            flat_log_path.write_text(formatted_log, encoding="utf-8")
+        formatted_log = format_hcr_log_text(
+            baseline=baseline,
+            ds_name=ds_name,
+            loss_mode=loss_mode,
+            base_m=base_m,
+            old_summary=old_summary,
+            b2_summary=b2_summary,
+            ens_summary=ens_summary,
+            fusion_calibrations=args.fusion_calibrations,
+        )
+        (ens_dir / "train_log.txt").write_text(formatted_log, encoding="utf-8")
+        flat_log_dir = Path(args.output_dir) / "formatted_logs"
+        flat_log_dir.mkdir(parents=True, exist_ok=True)
+        flat_log_path = flat_log_dir / f"{baseline}_{ds_name}_{loss_mode}_hcr_log.txt"
+        flat_log_path.write_text(formatted_log, encoding="utf-8")
 
-            (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
-            loss_out["ensemble_parallel"] = ens_summary
+        (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
+        loss_out["ensemble_parallel"] = ens_summary
 
-            fx = ens_summary["blend_fixed_3way"]
-            sr = ens_summary["sweep_per_ep"]
-            mp = ens_summary["map_ckpt_pair"]["sweep_per_ep"]
-            print(
-                f"\n--- [ensemble_parallel/{loss_mode}] {baseline}/{ds_name} | "
-                f"fixed(0.2/0.4/0.4): R1={fx['R1']:.3f}({fx['dR1']:+.3f}) R5@R1={fx['R5_at_R1']:.3f}({fx['dR5_at_R1']:+.3f}) "
-                f"| simplex{sr['w_r1']}: R1={sr['R1']:.3f}({sr['dR1']:+.3f}) R5@R1={sr['R5_at_R1']:.3f}({sr['dR5_at_R1']:+.3f}) "
-                f"| best_mAP_pair: mAP={mp['mAP']:.3f}({mp['dmAP']:+.3f}) ---"
-            )
-            print(f"  Saved formatted 66-row ASCII log -> {flat_log_path}")
-
-        if "stack_old_to_b2" in methods:
-            assert s_old_oof is not None and s_old_test_a02 is not None
-            s_o2b_summary, _, _, _, _, _ = train_rel_model(
-                "stack_old_to_b2", loss_mode, args, baseline, ds_name, group_dir / f"stack_old_to_b2_{loss_mode}",
-                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
-                extra_node_dim=3,
-                s_old_oof=s_old_oof,
-                s_old_test=s_old_test_a02,
-                s_old_test_foldavg=s_old_test_foldavg,
-                deployed_extra_params=old_params,
-                deployed_extra_ms=old_ms,
-            )
-            loss_out["stack_old_to_b2"] = s_o2b_summary
-
-        if "stack_b2_to_old" in methods:
-            assert val_cache is not None and b2_summary is not None and s_b2_test_a0 is not None
-            print(f"\n--- Building 2-fold PID-disjoint OOF for b2/{loss_mode} ({baseline}/{ds_name}) ---")
-            s_b2_oof = build_b2_oof(loss_mode, args, train_split, q_fold_id, ep_caches, val_cache, device)
-            s_b2o_summary = train_stack_b2_to_old(
-                loss_mode, args, baseline, ds_name, group_dir / f"stack_b2_to_old_{loss_mode}",
-                train_split, ep_caches, test_cache, exact_ranker, s_b2_oof, s_b2_test_a0,
-                b2_summary["rerank_a0"]["R1"], b2_params, b2_ms, alphas, device,
-            )
-            del s_b2_oof
-            loss_out["stack_b2_to_old"] = s_b2o_summary
+        fx = ens_summary["blend_fixed_3way"]
+        sr = ens_summary["sweep_per_ep"]
+        mp = ens_summary["map_ckpt_pair"]["sweep_per_ep"]
+        print(
+            f"\n--- [ensemble_parallel/{loss_mode}] {baseline}/{ds_name} | "
+            f"fixed(0.2/0.4/0.4): R1={fx['R1']:.3f}({fx['dR1']:+.3f}) R5@R1={fx['R5_at_R1']:.3f}({fx['dR5_at_R1']:+.3f}) "
+            f"| simplex{sr['w_r1']}: R1={sr['R1']:.3f}({sr['dR1']:+.3f}) R5@R1={sr['R5_at_R1']:.3f}({sr['dR5_at_R1']:+.3f}) "
+            f"| best_mAP_pair: mAP={mp['mAP']:.3f}({mp['dmAP']:+.3f}) ---"
+        )
+        print(f"  Saved formatted 66-row ASCII log -> {flat_log_path}")
 
         by_loss[loss_mode] = loss_out
 
     combo_summary: Dict = {
+        "architecture": "HCR-Rerank",
         "baseline": baseline,
         "dataset": ds_name,
-        "methods": sorted(methods),
+        "methods": ["old_gc", "b2", "ensemble_parallel"],
         "base": {"R1": base_m[0], "R5": base_m[1], "R10": base_m[2], "mAP": base_m[3], "mINP": base_m[4]},
+        "old_gc": old_summary,
         "losses": by_loss,
     }
-    if old_summary is not None:
-        combo_summary["old_gc"] = old_summary
     summary_path.write_text(json.dumps(combo_summary, indent=2), encoding="utf-8")
     print(f"\nSaved unified summary -> {summary_path}")
 
