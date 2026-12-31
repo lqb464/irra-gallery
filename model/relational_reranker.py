@@ -317,7 +317,7 @@ class EdgeBiasedTransformerLayer(nn.Module):
 
 
 class RelationalGraphReranker(nn.Module):
-    """Lightweight residual relational reranker (~55K params, or ~318K with hybrid semantic)."""
+    """Lightweight residual relational reranker (~55K params, ~594K hybrid, ~698K hybrid+ctx_query)."""
 
     def __init__(
         self,
@@ -331,11 +331,32 @@ class RelationalGraphReranker(nn.Module):
         use_hybrid_semantic: bool = False,
         sem_dim: int = 512,
         sem_dropout: float = 0.3,
+        extra_node_dim: int = 0,
+        use_ctx_query: bool = False,
+        ctx_dim: int = 64,
+        ctx_heads: int = 4,
+        ctx_dropout: float = 0.2,
+        ctx_rank_dropout: float = 0.5,
+        max_rank_tokens: int = 65,
     ) -> None:
         super().__init__()
         self.use_hybrid_semantic = bool(use_hybrid_semantic)
+        self.use_ctx_query = bool(use_ctx_query)
+        self.ctx_dim = int(ctx_dim)
+        self.ctx_rank_dropout = float(ctx_rank_dropout)
+        self.extra_node_dim = int(extra_node_dim)
         self.res_scale = float(res_scale)
-        eff_node_dim = node_dim + (2 if self.use_hybrid_semantic else 0)
+        eff_node_dim = (
+            node_dim
+            + (2 if self.use_hybrid_semantic else 0)
+            + (2 if self.use_ctx_query else 0)
+            + self.extra_node_dim
+        )
+
+        if self.use_hybrid_semantic or self.use_ctx_query:
+            self.sem_drop = nn.Dropout(sem_dropout)
+        else:
+            self.sem_drop = None
 
         if self.use_hybrid_semantic:
             self.sem_q_proj = nn.Linear(sem_dim, sem_dim)
@@ -344,11 +365,47 @@ class RelationalGraphReranker(nn.Module):
             nn.init.zeros_(self.sem_q_proj.bias)
             nn.init.zeros_(self.sem_c_proj.weight)
             nn.init.zeros_(self.sem_c_proj.bias)
-            self.sem_drop = nn.Dropout(sem_dropout)
         else:
             self.sem_q_proj = None
             self.sem_c_proj = None
-            self.sem_drop = None
+
+        if self.use_ctx_query:
+            if self.ctx_dim % ctx_heads != 0:
+                raise ValueError(f"ctx_dim ({self.ctx_dim}) must be divisible by ctx_heads ({ctx_heads})")
+            self.ctx_in_proj = nn.Linear(sem_dim, self.ctx_dim)
+            self.ctx_type_embed = nn.Embedding(2, self.ctx_dim)
+            nn.init.normal_(self.ctx_type_embed.weight, std=0.005)
+            self.ctx_rank_embed = nn.Embedding(max_rank_tokens, self.ctx_dim)
+            nn.init.normal_(self.ctx_rank_embed.weight, std=0.005)
+            self.ctx_in_norm = nn.LayerNorm(self.ctx_dim)
+            self.ctx_in_drop = nn.Dropout(ctx_dropout)
+            ctx_layer = nn.TransformerEncoderLayer(
+                d_model=self.ctx_dim,
+                nhead=ctx_heads,
+                dim_feedforward=self.ctx_dim * 2,
+                dropout=ctx_dropout,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.ctx_encoder = nn.TransformerEncoder(
+                ctx_layer,
+                num_layers=1,
+                norm=nn.LayerNorm(self.ctx_dim),
+                enable_nested_tensor=False,
+            )
+            self.ctx_out_proj = nn.Linear(self.ctx_dim, sem_dim)
+            # Strictly zero-init so epoch 0 output == exact identity (s_ctx == s_main)
+            nn.init.zeros_(self.ctx_out_proj.weight)
+            nn.init.zeros_(self.ctx_out_proj.bias)
+        else:
+            self.ctx_in_proj = None
+            self.ctx_type_embed = None
+            self.ctx_rank_embed = None
+            self.ctx_in_norm = None
+            self.ctx_in_drop = None
+            self.ctx_encoder = None
+            self.ctx_out_proj = None
 
         self.node_in = nn.Sequential(
             nn.Linear(eff_node_dim, d_model),
@@ -380,19 +437,67 @@ class RelationalGraphReranker(nn.Module):
         q_main: Optional[torch.Tensor] = None,
         c_main: Optional[torch.Tensor] = None,
         s_main: Optional[torch.Tensor] = None,
+        extra_node_feats: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         x_in = node_feats
-        if self.use_hybrid_semantic and self.sem_q_proj is not None and self.sem_c_proj is not None:
+        if self.use_hybrid_semantic or self.use_ctx_query:
             assert q_main is not None and c_main is not None and s_main is not None
             qn = F.normalize(q_main.float(), dim=-1)
             cn = F.normalize(c_main.float(), dim=-1)
-            qd = self.sem_drop(qn) if self.training else qn
-            cd = self.sem_drop(cn) if self.training else cn
-            q_sem = F.normalize(qn + self.sem_q_proj(qd), dim=-1)
-            c_sem = F.normalize(cn + self.sem_c_proj(cd), dim=-1)
-            s_sem = (q_sem.unsqueeze(1) * c_sem).sum(dim=-1)
-            s_sem_diff = s_sem - s_main.float()
-            x_in = torch.cat([x_in, s_sem.unsqueeze(-1), s_sem_diff.unsqueeze(-1)], dim=-1)
+            qd = self.sem_drop(qn) if (self.training and self.sem_drop is not None) else qn
+            cd = self.sem_drop(cn) if (self.training and self.sem_drop is not None) else cn
+
+            if self.use_hybrid_semantic and self.sem_q_proj is not None and self.sem_c_proj is not None:
+                q_sem = F.normalize(qn + self.sem_q_proj(qd), dim=-1)
+                c_sem = F.normalize(cn + self.sem_c_proj(cd), dim=-1)
+                s_sem = (q_sem.unsqueeze(1) * c_sem).sum(dim=-1)
+                s_sem_diff = s_sem - s_main.float()
+                x_in = torch.cat([x_in, s_sem.unsqueeze(-1), s_sem_diff.unsqueeze(-1)], dim=-1)
+
+            if (
+                self.use_ctx_query
+                and self.ctx_in_proj is not None
+                and self.ctx_type_embed is not None
+                and self.ctx_rank_embed is not None
+                and self.ctx_in_norm is not None
+                and self.ctx_in_drop is not None
+                and self.ctx_encoder is not None
+                and self.ctx_out_proj is not None
+            ):
+                seq = torch.cat([qd.unsqueeze(1), cd], dim=1)  # [B, 1+K, sem_dim]
+                bsz, seq_len, _ = seq.shape
+                h_ctx = self.ctx_in_proj(seq)
+
+                type_ids = torch.ones(seq_len, dtype=torch.long, device=h_ctx.device)
+                type_ids[0] = 0
+                h_ctx = h_ctx + self.ctx_type_embed(type_ids).unsqueeze(0)
+
+                rank_ids = torch.arange(seq_len, device=h_ctx.device).clamp(
+                    max=self.ctx_rank_embed.num_embeddings - 1
+                )
+                rank_emb = self.ctx_rank_embed(rank_ids).unsqueeze(0)
+                if self.training and self.ctx_rank_dropout > 0.0:
+                    keep_mask = (
+                        torch.rand((bsz, 1, 1), device=h_ctx.device) >= self.ctx_rank_dropout
+                    ).to(dtype=rank_emb.dtype)
+                    rank_emb = rank_emb * keep_mask
+                h_ctx = h_ctx + rank_emb
+
+                h_ctx = self.ctx_encoder(self.ctx_in_drop(self.ctx_in_norm(h_ctx)))
+                h_ctx_n = F.normalize(h_ctx, dim=-1)
+                h_ctx_d = self.sem_drop(h_ctx_n) if (self.training and self.sem_drop is not None) else h_ctx_n
+                ctx_delta = self.ctx_out_proj(h_ctx_d)
+                q_ctx = F.normalize(qn + ctx_delta[:, 0], dim=-1)
+                c_ctx = F.normalize(cn + ctx_delta[:, 1:], dim=-1)
+                s_ctx = (q_ctx.unsqueeze(1) * c_ctx).sum(dim=-1)
+                s_ctx_diff = s_ctx - s_main.float()
+                x_in = torch.cat([x_in, s_ctx.unsqueeze(-1), s_ctx_diff.unsqueeze(-1)], dim=-1)
+
+        if self.extra_node_dim > 0:
+            assert extra_node_feats is not None and extra_node_feats.shape[-1] == self.extra_node_dim
+            x_in = torch.cat(
+                [x_in, extra_node_feats.to(device=x_in.device, dtype=x_in.dtype)], dim=-1
+            )
 
         h = self.node_in(x_in)
         for layer in self.layers:

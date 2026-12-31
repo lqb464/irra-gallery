@@ -453,13 +453,14 @@ def evaluate_relational(
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
+    need_sem = model.use_hybrid_semantic or model.use_ctx_query
     rerank_chunks = []
     for start in range(0, num_q, 256):
         end = min(start + 256, num_q)
         nf_c = node_feats[start:end].to(device=device)
         ef_c = edge_feats[start:end].to(device=device)
         sb_c = base_topk[start:end].to(device=device)
-        if model.use_hybrid_semantic:
+        if need_sem:
             qm_c = q_main[start:end].to(device=device, dtype=torch.float32)
             cm_c = g_main[topk_ids[start:end].to(device=g_main.device)].to(device=device, dtype=torch.float32)
             sm_c = s_main_tk[start:end].to(device=device)
@@ -616,6 +617,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sem_lr", type=float, default=4e-5)
     p.add_argument("--sem_weight_decay", type=float, default=2e-2)
     p.add_argument("--sem_dropout", type=float, default=0.3)
+    p.add_argument("--use_ctx_query", action="store_true", help="Enable bottleneck contextual query refinement branch.")
+    p.add_argument("--ctx_dim", type=int, default=64)
+    p.add_argument("--ctx_lr", type=float, default=2e-4)
     p.add_argument("--num_epoch", type=int, default=20)
     p.add_argument("--warmup_epochs", type=int, default=2)
     p.add_argument("--batch_size", type=int, default=256)
@@ -734,18 +738,24 @@ def main() -> None:
         use_hybrid_semantic=(args.mode == "hybrid"),
         sem_dim=sem_dim,
         sem_dropout=args.sem_dropout,
+        use_ctx_query=args.use_ctx_query,
+        ctx_dim=args.ctx_dim,
     ).to(device)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    rel_params, sem_params = [], []
+    rel_params, sem_params, ctx_params = [], [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if pname.startswith(("sem_q_proj.", "sem_c_proj.")):
+        if pname.startswith(("sem_q_proj.", "sem_c_proj.", "ctx_in_proj.", "ctx_out_proj.")):
             sem_params.append(param)
+        elif pname.startswith(("ctx_type_embed.", "ctx_rank_embed.", "ctx_in_norm.", "ctx_encoder.")):
+            ctx_params.append(param)
         else:
             rel_params.append(param)
     param_groups = [{"params": rel_params, "lr": args.lr, "weight_decay": args.weight_decay}]
+    if ctx_params:
+        param_groups.append({"params": ctx_params, "lr": args.ctx_lr, "weight_decay": args.weight_decay})
     if sem_params:
         param_groups.append({"params": sem_params, "lr": args.sem_lr, "weight_decay": args.sem_weight_decay})
     optimizer = torch.optim.AdamW(param_groups)
@@ -839,7 +849,7 @@ def main() -> None:
                 pm_b = tr_cache["pos_mask"][idx].to(device=device)
 
                 optimizer.zero_grad()
-                if model.use_hybrid_semantic:
+                if model.use_hybrid_semantic or model.use_ctx_query:
                     q_abs = tr_cache["q_abs_ids"][idx]
                     c_ids = tr_cache["topk_ids"][idx]
                     qm_b = q_m_tr[q_abs].to(device=device, dtype=torch.float32)
