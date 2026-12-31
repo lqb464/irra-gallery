@@ -139,19 +139,12 @@ def _build_branch_summary_table(
     if old_summary is not None:
         p_s = _format_params(int(old_summary.get("params", 0)))
         ms_s = _fmt_num(old_summary.get("ms_per_q"), 3)
-        for tag, key, ep_key in [
-            ("a=0.00", "rerank_a0", "R1_ep"),
-            ("a=0.20", "gal_a02", "R1_ep"),
-            ("sweep", "sweep_per_ep", "R1_ep"),
-        ]:
+        for tag, key in [("a=0.00", "rerank_a0"), ("a=0.20", "gal_a02"), ("sweep", "sweep_per_ep")]:
             obj = old_summary.get(key)
             if obj is None:
                 continue
-            ep_str = f" (e{obj[ep_key]})" if ep_key in obj and obj[ep_key] else ""
-            if tag == "sweep" and "R1_a" in obj:
-                tag_lbl = f"sw a={obj['R1_a']:.1f}{ep_str}"
-            else:
-                tag_lbl = f"{tag}{ep_str}"
+            ep_str = f" (e{obj['R1_ep']})" if obj.get("R1_ep") else ""
+            tag_lbl = f"sw a={obj['R1_a']:.1f}{ep_str}" if (tag == "sweep" and "R1_a" in obj) else f"{tag}{ep_str}"
             rows.append([
                 "old_gc (CST)", tag_lbl, p_s, ms_s,
                 _fmt_num(obj.get("R1")), _fmt_num(obj.get("dR1"), signed=True),
@@ -166,10 +159,7 @@ def _build_branch_summary_table(
             if obj is None:
                 continue
             ep_str = f" (e{obj['R1_ep']})" if obj.get("R1_ep") else ""
-            if tag == "sweep" and "R1_a" in obj:
-                tag_lbl = f"sw a={obj['R1_a']:.1f}{ep_str}"
-            else:
-                tag_lbl = f"{tag}{ep_str}"
+            tag_lbl = f"sw a={obj['R1_a']:.1f}{ep_str}" if (tag == "sweep" and "R1_a" in obj) else f"{tag}{ep_str}"
             rows.append([
                 f"b2 (EBGR/{loss_mode})", tag_lbl, p_s, ms_s,
                 _fmt_num(obj.get("R1")), _fmt_num(obj.get("dR1"), signed=True),
@@ -211,6 +201,9 @@ def _build_pair_ref_table(pair_obj: Dict, base_m: Sequence[float]) -> str:
         add_simplex_ref("ref_base", 1.0, 0.0, 0.0, "official")
         add_simplex_ref("only_old_gc", 0.0, 1.0, 0.0, "CST only")
         add_simplex_ref("only_b2", 0.0, 0.0, 1.0, "EBGR only")
+        add_simplex_ref("fixed_50_50", 0.0, 0.5, 0.5, "equal branches")
+        add_simplex_ref("fixed_0.2_0.4_0.4", 0.2, 0.4, 0.4, "preset 2/4/4")
+        add_simplex_ref("fixed_0.4_0.3_0.3", 0.4, 0.3, 0.3, "preset 4/3/3")
     else:
         rows.append([
             "ref_base", "1.00", "0.00", "0.00",
@@ -218,42 +211,15 @@ def _build_pair_ref_table(pair_obj: Dict, base_m: Sequence[float]) -> str:
             _fmt_num(base_m[3]), _fmt_num(base_m[4]),
             "+0.000", "+0.000", "+0.000", "official",
         ])
-
-    if "blend_50_50" in pair_obj:
-        add_dict_ref("fixed_50_50", (0.0, 0.5, 0.5), pair_obj["blend_50_50"], "zero-tuning")
-    if "fixed_3way" in pair_obj:
-        w = pair_obj["fixed_3way"].get("weights", (0.2, 0.4, 0.4))
-        add_dict_ref("fixed_0.2_0.4_0.4", w, pair_obj["fixed_3way"], "zero-tuning")
-
-    if "oof_selected" in pair_obj:
-        oo = pair_obj["oof_selected"]
-        add_dict_ref(
-            "oof_selected",
-            oo["weights"],
-            oo,
-            f"0% leak | oofR1={oo.get('oof_R1', 0.0):.2f} hMAP={oo.get('oof_head_mAP', 0.0):.2f}",
-        )
-    if "adaptive_gate" in pair_obj:
-        gt = pair_obj["adaptive_gate"]
-        fb = " fallback" if gt.get("used_prior_fallback") else ""
-        add_dict_ref(
-            "adaptive_gate",
-            gt["mean_w"],
-            gt,
-            f"0% leak | ep={gt.get('best_ep_cv', 0)} b={gt.get('mean_beta', 0.0):.2f} tau={gt.get('tau_final', 0.0):.2f}{fb}",
-        )
-    if "adaptive_gate_cv_ens" in pair_obj:
-        ge = pair_obj["adaptive_gate_cv_ens"]
-        add_dict_ref(
-            "adaptive_gate_cv",
-            ge["mean_w"],
-            ge,
-            f"0% leak | 2-fold avg b={ge.get('mean_beta', 0.0):.2f}",
-        )
+        if "blend_50_50" in pair_obj:
+            add_dict_ref("fixed_50_50", (0.0, 0.5, 0.5), pair_obj["blend_50_50"], "equal branches")
+        if "fixed_3way" in pair_obj:
+            w = pair_obj["fixed_3way"].get("weights", (0.2, 0.4, 0.4))
+            add_dict_ref("fixed_0.2_0.4_0.4", w, pair_obj["fixed_3way"], "preset 2/4/4")
 
     if "oracle_2m" in pair_obj:
         o2 = pair_obj["oracle_2m"]
-        add_dict_ref("oracle_2m_R1", (0.0, o2["w_old_r1"], o2["w_b2_r1"]), o2, "w_base=0")
+        add_dict_ref("oracle_2m_R1", (0.0, o2["w_old_r1"], o2["w_b2_r1"]), o2, "best w_base=0")
     if "oracle_3m" in pair_obj:
         o3 = pair_obj["oracle_3m"]
         w_r1 = o3["w_r1"]
@@ -275,17 +241,16 @@ def format_hcr_log_text(
     old_summary: Optional[Dict],
     b2_summary: Optional[Dict],
     ens_summary: Dict,
-    fusion_calibrations: Sequence[str],
 ) -> str:
-    """Render a full, clean sweep_11x11-style ASCII log for an HCR-Rerank ensemble run."""
+    """Render a clean sweep_11x11-style ASCII log for one HCR-Rerank `(baseline, dataset)` pair."""
     params = int(ens_summary.get("params", 0))
     ms_q = float(ens_summary.get("ms_per_q", 0.0))
     lines: List[str] = [
         (
-            f"method=ensemble_parallel (HCR-Rerank) | baseline={baseline} | dataset={ds_name} "
+            f"method=HCR-Rerank (CST + EBGR) | baseline={baseline} | dataset={ds_name} "
             f"| loss={loss_mode} | params={params:,} ({_format_params(params)}) | ms/q={ms_q:.3f}"
         ),
-        "Convention: s_final = w_base * cal(s_base) + w_old * cal(s_old) + w_b2 * cal(s_b2), sum(w) = 1.00 (66-point simplex, step=0.10)",
+        "Convention: s_final = w_base * s_base + w_old * s_old + w_b2 * s_b2, sum(w) = 1.00 (66-point simplex, step=0.10)",
         (
             f"Official baseline: w=[1.00, 0.00, 0.00] "
             f"(R1={base_m[0]:.3f}, R5={base_m[1]:.3f}, R10={base_m[2]:.3f}, mAP={base_m[3]:.3f}, mINP={base_m[4]:.3f})"
@@ -295,78 +260,132 @@ def format_hcr_log_text(
         _build_branch_summary_table(base_m, old_summary, b2_summary, loss_mode),
     ]
 
-    oof_stats = ens_summary.get("oof_stats")
-    if isinstance(oof_stats, dict):
-        lines.extend([
-            "",
-            (
-                "OOF_VAL_STATS (2-fold PID+gallery disjoint, clean view 0): "
-                f"Base R1={oof_stats.get('base_r1', 0.0):.3f} | "
-                f"old_gc@0.2 R1={oof_stats.get('old_r1_a02', 0.0):.3f} | "
-                f"b2@0 R1={oof_stats.get('b2_r1_a0', 0.0):.3f} | "
-                f"hMAP: base={oof_stats.get('base_hmap', 0.0):.3f}, "
-                f"old={oof_stats.get('old_hmap', 0.0):.3f}, "
-                f"b2={oof_stats.get('b2_hmap', 0.0):.3f}"
-            ),
-        ])
-
-    hcr_fusion = ens_summary.get("hcr_fusion", {})
-    for cal in fusion_calibrations:
-        cal_block = hcr_fusion.get(cal)
-        if not cal_block:
+    for pair_key, pair_title in [
+        ("r1_pair", "best_R1 pair (old best_a02 + b2 best)"),
+        ("map_pair", "best_mAP pair (old best_map + b2 best_map)"),
+        ("sweep_pair", "best_sweep pair (old best_sweep + b2 best_sweep)"),
+    ]:
+        pair_obj = ens_summary.get(pair_key)
+        if not isinstance(pair_obj, dict):
             continue
-        for pair_tag, pair_title in [
-            ("r1_pair", "best_R1 pair (old best_a02 + b2 best)"),
-            ("map_pair", "best_mAP pair (old best_map + b2 best_map)"),
-        ]:
-            pair_obj = cal_block.get(pair_tag)
-            if not pair_obj:
-                continue
-            simplex = pair_obj.get("simplex_66") or []
-            lines.extend([
-                "",
-                f"==================== [{cal}] {pair_title} ====================",
-                "Reference & Fusion Methods:",
-                _build_pair_ref_table(pair_obj, base_m),
-            ])
-            if simplex:
-                lines.extend([
-                    "",
-                    f"Top-10 Simplex by R@1 ({cal} | {pair_tag}):",
-                    format_top_simplex_table(simplex, sort_by="R1", top_n=10),
-                    "",
-                    f"Top-10 Simplex by mAP ({cal} | {pair_tag}):",
-                    format_top_simplex_table(simplex, sort_by="mAP", top_n=10),
-                    "",
-                    f"Full 66-Point Simplex Sweep ({cal} | {pair_tag}, 66 rows, grouped by w_base):",
-                    format_full_simplex_table(simplex),
-                ])
-
-    sw_pair = ens_summary.get("sweep_ckpt_pair")
-    if isinstance(sw_pair, dict):
-        sw_rows = sw_pair.get("simplex_66") or []
+        simplex = pair_obj.get("simplex_66") or []
         lines.extend([
             "",
-            "==================== [raw] best_sweep pair (old best_sweep + b2 best_sweep) ====================",
+            f"==================== {pair_title} ====================",
+            "Reference & Key Fixed Blends:",
+            _build_pair_ref_table(pair_obj, base_m),
         ])
-        if sw_rows:
+        if simplex:
             lines.extend([
-                "Top-10 Simplex by R@1 (raw | sweep_pair):",
-                format_top_simplex_table(sw_rows, sort_by="R1", top_n=10),
                 "",
-                "Top-10 Simplex by mAP (raw | sweep_pair):",
-                format_top_simplex_table(sw_rows, sort_by="mAP", top_n=10),
+                f"Top-10 Simplex by R@1 ({pair_key}):",
+                format_top_simplex_table(simplex, sort_by="R1", top_n=10),
                 "",
-                "Full 66-Point Simplex Sweep (raw | sweep_pair, 66 rows, grouped by w_base):",
-                format_full_simplex_table(sw_rows),
+                f"Top-10 Simplex by mAP ({pair_key}):",
+                format_top_simplex_table(simplex, sort_by="mAP", top_n=10),
+                "",
+                f"Full 66-Point Simplex Sweep ({pair_key}, 66 rows, grouped by w_base):",
+                format_full_simplex_table(simplex),
             ])
-        else:
-            sw_view = {
-                "blend_50_50": sw_pair.get("blend_50_50", {}),
-                "fixed_3way": sw_pair.get("blend_fixed_3way", {}),
-                "oracle_2m": sw_pair.get("rerank_a0", {}),
-                "oracle_3m": sw_pair.get("sweep_per_ep", {}),
-            }
-            lines.append(_build_pair_ref_table(sw_view, base_m))
 
+    return "\n".join(lines) + "\n"
+
+
+def format_global_simplex_log_text(
+    records: Sequence[Dict],
+    loss_mode: str = "ce_mil",
+) -> str:
+    """Aggregate all 66 simplex points across all `(baseline, dataset)` records in sweep_11x11 style."""
+    if not records:
+        return "No records provided.\n"
+
+    datasets = sorted({str(r["dataset"]) for r in records})
+    backbones = sorted({str(r["baseline"]) for r in records})
+    n_total = len(records)
+
+    r1_maps: List[Dict[Tuple[float, float, float], Dict]] = []
+    mp_maps: List[Dict[Tuple[float, float, float], Dict]] = []
+    ds_indices: Dict[str, List[int]] = {d: [] for d in datasets}
+    for idx, rec in enumerate(records):
+        ens = rec["losses"][loss_mode]["ensemble_parallel"]
+        r1_maps.append({
+            (round(float(x["w_base"]), 4), round(float(x["w_old"]), 4), round(float(x["w_b2"]), 4)): x
+            for x in ens["r1_pair"]["simplex_66"]
+        })
+        mp_maps.append({
+            (round(float(x["w_base"]), 4), round(float(x["w_old"]), 4), round(float(x["w_b2"]), 4)): x
+            for x in ens["map_pair"]["simplex_66"]
+        })
+        ds_indices[str(rec["dataset"])].append(idx)
+
+    keys = sorted(r1_maps[0].keys())
+    agg_rows: List[Dict] = []
+    for k in keys:
+        r1_vals = [m[k]["dR1"] for m in r1_maps]
+        r5_vals = [m[k]["dR5"] for m in r1_maps]
+        mp_vals = [m[k]["dmAP"] for m in mp_maps]
+        entry: Dict = {
+            "w_base": k[0], "w_old": k[1], "w_b2": k[2],
+            "avg_dR1": sum(r1_vals) / n_total,
+            "pos": sum(1 for v in r1_vals if v > 1e-6),
+            "avg_dR5": sum(r5_vals) / n_total,
+            "avg_dmAP": sum(mp_vals) / n_total,
+            "per_ds_dR1": {
+                d: sum(r1_maps[i][k]["dR1"] for i in idxs) / len(idxs)
+                for d, idxs in ds_indices.items()
+            },
+        }
+        agg_rows.append(entry)
+
+    short_ds = [d.replace("-PEDES", "").replace("Reid", "") for d in datasets]
+    base_headers = ["w_base", "w_old", "w_b2", "r1_dR1", "pos/N", "r1_dR5", "map_dmAP"]
+    ds_headers = [f"{sd}_dR1" for sd in short_ds]
+
+    def to_cells(item: Dict, prefix: Optional[List[str]] = None) -> List[str]:
+        row = [
+            _fmt_num(item["w_base"], 2),
+            _fmt_num(item["w_old"], 2),
+            _fmt_num(item["w_b2"], 2),
+            _fmt_num(item["avg_dR1"], 3, signed=True),
+            f"{item['pos']}/{n_total}",
+            _fmt_num(item["avg_dR5"], 3, signed=True),
+            _fmt_num(item["avg_dmAP"], 3, signed=True),
+        ]
+        for d in datasets:
+            row.append(_fmt_num(item["per_ds_dR1"][d], 3, signed=True))
+        return ([*prefix, *row]) if prefix is not None else row
+
+    top_r1 = sorted(agg_rows, key=lambda x: (x["avg_dR1"], x["avg_dmAP"]), reverse=True)[:10]
+    top_mp = sorted(agg_rows, key=lambda x: (x["avg_dmAP"], x["avg_dR1"]), reverse=True)[:10]
+
+    lines: List[str] = [
+        (
+            f"GLOBAL_SIMPLEX_SWEEP (HCR-Rerank) | N={n_total} pairs | loss={loss_mode} "
+            f"| datasets={datasets} | backbones={backbones}"
+        ),
+        "Convention: s_final = w_base * s_base + w_old * s_old + w_b2 * s_b2, sum(w) = 1.00 (66-point simplex, step=0.10)",
+        "Metrics: r1_dR1/pos/r1_dR5 measured on best_R1 pair (`r1_pair`); map_dmAP measured on best_mAP pair (`map_pair`).",
+        "",
+        "Top-10 Global Fixed Weights by R@1 (r1_pair):",
+        format_ascii_table(
+            ["rank", *base_headers, *ds_headers],
+            [to_cells(it, [f"#{i}"]) for i, it in enumerate(top_r1, start=1)],
+            col_aligns=["<"] + [">"] * (len(base_headers) + len(ds_headers)),
+        ),
+        "",
+        "Top-10 Global Fixed Weights by mAP (map_pair):",
+        format_ascii_table(
+            ["rank", *base_headers, *ds_headers],
+            [to_cells(it, [f"#{i}"]) for i, it in enumerate(top_mp, start=1)],
+            col_aligns=["<"] + [">"] * (len(base_headers) + len(ds_headers)),
+        ),
+        "",
+        f"Full 66-Point Global Average Sweep (N={n_total} pairs, 66 rows, grouped by w_base):",
+        format_ascii_table(
+            [*base_headers, *ds_headers],
+            [to_cells(it) for it in agg_rows],
+            col_aligns=[">"] * (len(base_headers) + len(ds_headers)),
+            group_col=0,
+        ),
+    ]
     return "\n".join(lines) + "\n"
