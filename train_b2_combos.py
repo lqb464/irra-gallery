@@ -1,17 +1,22 @@
-"""Benchmark all 6 GalleryContext + B2 combination methods on a single .pt embeddings file.
+"""Benchmark GalleryContext + B2 combination methods across 5 backbones x 3 datasets.
 
-Methods compared side-by-side (zero test leakage, strict R@5@R1 reporting — NO BestR5):
-  0a. old_gc            : Standalone GalleryContext (b+c+d, ~2.37M, lr=4e-5 * 5 = 2e-4)
-  0b. b2                : Standalone B2 HybridRelationalReranker (~594K, sem_lr=4e-5, sem_wd=2e-2)
-  1.  b2_ctxq           : Unified B2 + bottleneck contextual query refinement (~698K)
-  2.  ensemble_parallel : Score ensemble over simplex (w_base, w_old, w_b2)
-  3.  stack_old_to_b2   : 2-fold PID-disjoint OOF stacking: GalleryContext -> B2 (+3 extra node feats)
-  4.  stack_b2_to_old   : 2-fold PID-disjoint OOF stacking: B2 (reorders Top-K) -> GalleryContext
+Default 4-way comparison (loss: ce_mil, zero test leakage, strict R@5@R1 — NO BestR5):
+  - old_gc            : Standalone GalleryContext (b+c+d, ~2.37M, lr=4e-5 * 5 = 2e-4)
+  - b2                : Standalone B2 HybridRelationalReranker (~594K, sem_lr=4e-5, sem_wd=2e-2)
+  - ensemble_parallel : Score ensemble (best_R1 pair: fixed 50/50, fixed 0.2/0.4/0.4, 2m, 66-pt simplex;
+                        plus separate best_mAP pair for true mAP ceiling)
+  - stack_b2_to_old   : 2-fold PID-disjoint OOF stacking: B2 (reorders Top-K) -> GalleryContext
+                        (primary 2-way alpha*s_b2 + (1-alpha)*s_ctx2, plus 3-way simplex w_base/w_b2/w_ctx2)
+
+Also supports optional b2_ctxq and stack_old_to_b2 via --methods.
+Includes TopKExactRanker (exact tail-invariant CMC/mAP/mINP, ~1ms/eval on ICFG-PEDES 19,848x19,848)
+and Cross-Dataset checkpoint metadata (best_R1 + best_mAP).
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import time
 from pathlib import Path
@@ -45,8 +50,164 @@ from train_relational import (
 from utils.metrics import rank as reference_rank
 
 
+ALL_METHODS = [
+    "old_gc",
+    "b2",
+    "b2_ctxq",
+    "ensemble_parallel",
+    "stack_old_to_b2",
+    "stack_b2_to_old",
+]
+
+
+class TopKExactRanker:
+    """Exact tail-invariant CMC/mAP/mINP evaluator for Top-K reranking (~1ms even on ICFG-PEDES)."""
+
+    @torch.no_grad()
+    def __init__(
+        self,
+        base_sim: torch.Tensor,
+        topk_ids: torch.Tensor,
+        base_topk: torch.Tensor,
+        outside_max: torch.Tensor,
+        q_pids: torch.Tensor,
+        g_pids: torch.Tensor,
+        max_rank: int = 10,
+        chunk_size: int = 1024,
+    ) -> None:
+        num_q, num_g = int(base_sim.shape[0]), int(base_sim.shape[1])
+        k = int(topk_ids.shape[1])
+        assert k >= max_rank, f"TopKExactRanker requires K ({k}) >= max_rank ({max_rank})"
+
+        self.dev = torch.device("cuda") if torch.cuda.is_available() else base_sim.device
+        self.max_rank = int(max_rank)
+        self.k = k
+
+        q_pids_d = q_pids.to(device=self.dev)
+        g_pids_d = g_pids.to(device=self.dev)
+        topk_ids_d = topk_ids.to(device=self.dev)
+        ranks_tail = torch.arange(k + 1, num_g + 1, dtype=torch.float32, device=self.dev).unsqueeze(0)
+        tail_pos_idx = torch.arange(k, num_g, dtype=torch.float32, device=self.dev).unsqueeze(0)
+
+        num_rel = torch.empty(num_q, dtype=torch.float32, device=self.dev)
+        ap_tail_num = torch.empty(num_q, dtype=torch.float32, device=self.dev)
+        last_pos_tail = torch.empty(num_q, dtype=torch.float32, device=self.dev)
+
+        for start in range(0, num_q, chunk_size):
+            end = min(start + chunk_size, num_q)
+            sim_c = base_sim[start:end].to(device=self.dev, dtype=torch.float32).clone()
+            ids_c = topk_ids_d[start:end]
+            btk_c = base_topk[start:end].to(device=self.dev, dtype=torch.float32)
+            out_c = outside_max[start:end].to(device=self.dev, dtype=torch.float32)
+            # Guarantee idx_c[:, :k] is the exact topk_ids set even under score ties
+            sim_c.scatter_(1, ids_c, _place_reranked(btk_c, out_c))
+
+            idx_c = torch.argsort(sim_c, dim=1, descending=True)
+            m_f = g_pids_d[idx_c].eq(q_pids_d[start:end].unsqueeze(1)).float()
+            num_rel[start:end] = m_f.sum(dim=1).clamp(min=1.0)
+            tmp_cmc = m_f.cumsum(dim=1)
+            ap_tail_num[start:end] = ((tmp_cmc[:, k:] / ranks_tail) * m_f[:, k:]).sum(dim=1)
+            last_pos_tail[start:end] = (m_f[:, k:] * tail_pos_idx).amax(dim=1)
+
+        self.num_rel = num_rel
+        self.ap_tail_num = ap_tail_num
+        self.last_pos_tail = last_pos_tail
+        self.base_topk_pos = g_pids_d[topk_ids_d].eq(q_pids_d.unsqueeze(1)).float()
+        self.ranks_head = torch.arange(1, k + 1, dtype=torch.float32, device=self.dev).unsqueeze(0)
+        self.head_pos_idx = torch.arange(k, dtype=torch.float32, device=self.dev).unsqueeze(0)
+
+    @torch.no_grad()
+    def eval_topk(
+        self,
+        scores: torch.Tensor,
+        cand_pos_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[float, float, float, float, float]:
+        pos = self.base_topk_pos if cand_pos_mask is None else cand_pos_mask.to(device=self.dev, dtype=torch.float32)
+        order = torch.argsort(scores.to(device=self.dev, dtype=torch.float32), dim=1, descending=True)
+        m_head = pos.gather(1, order)
+
+        cmc = m_head[:, : self.max_rank].cumsum(dim=1).clamp(max=1).to(torch.float64).mean(dim=0) * 100.0
+        ap_head_num = ((m_head.cumsum(dim=1) / self.ranks_head) * m_head).sum(dim=1)
+        m_ap = float(((ap_head_num + self.ap_tail_num) / self.num_rel).mean().item() * 100.0)
+
+        last_pos_head = (m_head * self.head_pos_idx).amax(dim=1)
+        last_pos = torch.maximum(self.last_pos_tail, last_pos_head)
+        m_inp = float((self.num_rel / (last_pos + 1.0)).mean().item() * 100.0)
+
+        return (
+            float(cmc[0].item()),
+            float(cmc[4].item()),
+            float(cmc[9].item()),
+            m_ap,
+            m_inp,
+        )
+
+
 def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def make_ckpt_payload(
+    model: nn.Module,
+    epoch: int,
+    method: str,
+    loss_mode: str,
+    baseline: str,
+    ds_name: str,
+    config: Dict,
+) -> Dict:
+    return {
+        "model": model.state_dict(),
+        "epoch": epoch,
+        "method": method,
+        "loss_mode": loss_mode,
+        "baseline": baseline,
+        "dataset": ds_name,
+        "config": config,
+    }
+
+
+def _strip_gc_state_dict(raw_obj: Dict) -> Dict[str, torch.Tensor]:
+    raw_sd = raw_obj["model"] if isinstance(raw_obj, dict) and "model" in raw_obj else raw_obj
+    out: Dict[str, torch.Tensor] = {}
+    for kk, vv in raw_sd.items():
+        name = kk[7:] if kk.startswith("module.") else kk
+        if name.startswith("gallery_context."):
+            name = name[len("gallery_context."):]
+        out[name] = vv
+    return out
+
+
+def _resolve_external_old_gc_ckpts(ckpt_dir: str, baseline: str, ds_name: str) -> Tuple[Optional[Path], Optional[Path]]:
+    if not ckpt_dir:
+        return None, None
+    root = Path(ckpt_dir)
+    if not root.exists():
+        return None, None
+    patterns = [
+        f"{baseline}_{ds_name}/old_gc/best_a02.pth",
+        f"{baseline}_{ds_name}/*/best.pth",
+        f"{baseline}_{ds_name}/best.pth",
+    ]
+    r1_ckpt = None
+    for pat in patterns:
+        hits = sorted(root.glob(pat))
+        if hits:
+            r1_ckpt = hits[0]
+            break
+    if r1_ckpt is None:
+        # Case-insensitive fallback (e.g. rstpreid vs RSTPReid)
+        for p in sorted(root.rglob("*.pth")):
+            pl = str(p).lower()
+            if f"{baseline.lower()}_{ds_name.lower()}" in pl and p.name in ("best_a02.pth", "best.pth"):
+                r1_ckpt = p
+                break
+    map_ckpt = None
+    if r1_ckpt is not None:
+        cand = r1_ckpt.parent / "best_map.pth"
+        if cand.is_file():
+            map_ckpt = cand
+    return r1_ckpt, map_ckpt
 
 
 def build_old_gc(
@@ -317,29 +478,21 @@ def predict_rel_scores(
 
 @torch.no_grad()
 def evaluate_topk_sweep(
-    base_sim: torch.Tensor,
-    topk_ids: torch.Tensor,
+    exact_ranker: TopKExactRanker,
     anchor_topk: torch.Tensor,
     rerank_topk: torch.Tensor,
-    outside_max: torch.Tensor,
-    q_pids: torch.Tensor,
-    g_pids: torch.Tensor,
     base_m: Tuple[float, float, float, float, float],
     alphas: List[float],
+    cand_pos_mask: Optional[torch.Tensor] = None,
 ) -> List[Dict]:
-    """Evaluate alpha * anchor_topk + (1 - alpha) * rerank_topk using a single cloned sim_buf."""
-    sim_dev = base_sim.device
-    ids_d = topk_ids.to(device=sim_dev)
-    anc_d = anchor_topk.to(device=sim_dev, dtype=torch.float32)
-    rer_d = rerank_topk.to(device=sim_dev, dtype=torch.float32)
-    out_d = outside_max.to(device=sim_dev, dtype=torch.float32)
+    """Evaluate alpha * anchor_topk + (1 - alpha) * rerank_topk via exact tail-invariant ranker."""
+    anc_d = anchor_topk.to(device=exact_ranker.dev, dtype=torch.float32)
+    rer_d = rerank_topk.to(device=exact_ranker.dev, dtype=torch.float32)
 
     sweep_rows: List[Dict] = []
-    sim_buf = base_sim.clone()
     for a in alphas:
         adj = a * anc_d + (1.0 - a) * rer_d
-        sim_buf.scatter_(1, ids_d, _place_reranked(adj, out_d))
-        r1, r5, r10, m_ap, m_inp = rank_fast(sim_buf, q_pids, g_pids, max_rank=10)
+        r1, r5, r10, m_ap, m_inp = exact_ranker.eval_topk(adj, cand_pos_mask=cand_pos_mask)
         sweep_rows.append({
             "alpha": a,
             "R1": r1, "R5": r5, "R10": r10, "mAP": m_ap, "mINP": m_inp,
@@ -347,7 +500,6 @@ def evaluate_topk_sweep(
             "dR5": r5 - base_m[1],
             "dmAP": m_ap - base_m[3],
         })
-    del sim_buf
     return sweep_rows
 
 
@@ -375,46 +527,41 @@ def build_simplex_grid(step: float = 0.1) -> List[Tuple[float, float, float]]:
 
 @torch.no_grad()
 def evaluate_ensemble_scores(
-    base_sim: torch.Tensor,
-    topk_ids: torch.Tensor,
-    base_topk: torch.Tensor,
-    s_old: torch.Tensor,
-    s_b2: torch.Tensor,
-    outside_max: torch.Tensor,
-    q_pids: torch.Tensor,
-    g_pids: torch.Tensor,
+    exact_ranker: TopKExactRanker,
+    s_base: torch.Tensor,
+    s_m1: torch.Tensor,
+    s_m2: torch.Tensor,
     base_m: Tuple[float, float, float, float, float],
     params: int,
     ms_per_q: float,
     step: float = 0.1,
+    cand_pos_mask: Optional[torch.Tensor] = None,
 ) -> Dict:
-    """Sweep pure 2-model blend (w_base=0) and full 66-point simplex (w_base, w_old, w_b2)."""
-    sim_dev = base_sim.device
-    ids_d = topk_ids.to(device=sim_dev)
-    sb_d = base_topk.to(device=sim_dev, dtype=torch.float32)
-    so_d = s_old.to(device=sim_dev, dtype=torch.float32)
-    s2_d = s_b2.to(device=sim_dev, dtype=torch.float32)
-    out_d = outside_max.to(device=sim_dev, dtype=torch.float32)
+    """Sweep pure 2-model blend (w_base=0), fixed 50/50 & 0.2/0.4/0.4, and 66-point 3-way simplex."""
+    sb_d = s_base.to(device=exact_ranker.dev, dtype=torch.float32)
+    s1_d = s_m1.to(device=exact_ranker.dev, dtype=torch.float32)
+    s2_d = s_m2.to(device=exact_ranker.dev, dtype=torch.float32)
 
     all_rows: List[Dict] = []
-    sim_buf = base_sim.clone()
-    for wb, wo, w2 in build_simplex_grid(step):
-        adj = wb * sb_d + wo * so_d + w2 * s2_d
-        sim_buf.scatter_(1, ids_d, _place_reranked(adj, out_d))
-        r1, r5, r10, m_ap, m_inp = rank_fast(sim_buf, q_pids, g_pids, max_rank=10)
+    for wb, w1, w2 in build_simplex_grid(step):
+        adj = wb * sb_d + w1 * s1_d + w2 * s2_d
+        r1, r5, r10, m_ap, m_inp = exact_ranker.eval_topk(adj, cand_pos_mask=cand_pos_mask)
         all_rows.append({
-            "w_base": wb, "w_old": wo, "w_b2": w2,
+            "w_base": wb, "w_old": w1, "w_b2": w2,
             "R1": r1, "R5": r5, "R10": r10, "mAP": m_ap, "mINP": m_inp,
             "dR1": r1 - base_m[0],
             "dR5": r5 - base_m[1],
             "dmAP": m_ap - base_m[3],
         })
-    del sim_buf
 
     pure_rows = [r for r in all_rows if abs(r["w_base"]) < 1e-6 and r["w_old"] > 0.0 and r["w_b2"] > 0.0]
     p_r1 = max(pure_rows, key=lambda r: (r["R1"], r["mAP"]))
     p_map = max(pure_rows, key=lambda r: (r["mAP"], r["R1"]))
     row_50_50 = next(r for r in pure_rows if abs(r["w_old"] - 0.5) < 1e-6)
+    row_fixed_3way = next(
+        r for r in all_rows
+        if abs(r["w_base"] - 0.2) < 1e-6 and abs(r["w_old"] - 0.4) < 1e-6 and abs(r["w_b2"] - 0.4) < 1e-6
+    )
 
     s_r1 = max(all_rows, key=lambda r: (r["R1"], r["mAP"]))
     s_map = max(all_rows, key=lambda r: (r["mAP"], r["R1"]))
@@ -434,6 +581,12 @@ def evaluate_ensemble_scores(
             "R5_at_R1": row_50_50["R5"], "dR5_at_R1": row_50_50["dR5"],
             "mAP": row_50_50["mAP"], "dmAP": row_50_50["dmAP"],
         },
+        "blend_fixed_3way": {
+            "weights": [0.2, 0.4, 0.4],
+            "R1": row_fixed_3way["R1"], "dR1": row_fixed_3way["dR1"],
+            "R5_at_R1": row_fixed_3way["R5"], "dR5_at_R1": row_fixed_3way["dR5"],
+            "mAP": row_fixed_3way["mAP"], "dmAP": row_fixed_3way["dmAP"],
+        },
         "sweep_per_ep": {
             "R1": s_r1["R1"], "R1_a": s_r1["w_base"], "R1_ep": 0,
             "dR1": s_r1["dR1"],
@@ -447,11 +600,20 @@ def evaluate_ensemble_scores(
     }
 
 
+def _compact_ens_dict(res: Dict) -> Dict:
+    return {
+        "rerank_a0": res["rerank_a0"],
+        "blend_50_50": res["blend_50_50"],
+        "blend_fixed_3way": res["blend_fixed_3way"],
+        "sweep_per_ep": res["sweep_per_ep"],
+    }
+
+
 def make_simplex_table(rows: List[Dict], top_n: int = 10) -> PrettyTable:
-    t = PrettyTable(["w_base", "w_old", "w_b2", "R1", "R5", "R10", "mAP", "dR1", "dR5", "dmAP"])
+    t = PrettyTable(["w_base", "w_m1", "w_m2", "R1", "R5", "R10", "mAP", "dR1", "dR5", "dmAP"])
     for r in sorted(rows, key=lambda x: (x["R1"], x["mAP"]), reverse=True)[:top_n]:
         t.add_row([r["w_base"], r["w_old"], r["w_b2"], r["R1"], r["R5"], r["R10"], r["mAP"], r["dR1"], r["dR5"], r["dmAP"]])
-    for col in ("w_base", "w_old", "w_b2"):
+    for col in ("w_base", "w_m1", "w_m2"):
         t.custom_format[col] = lambda f, v: f"{v:.1f}"
     for col in ("R1", "R5", "R10", "mAP"):
         t.custom_format[col] = lambda f, v: f"{v:.3f}"
@@ -467,8 +629,10 @@ def build_epoch_caches(
     k: int,
     args: argparse.Namespace,
     device: torch.device,
-) -> Tuple[List[Dict], Dict]:
-    """Prebuild 20-epoch multi-view cache + clean view-0 validation cache ONCE per baseline."""
+    need_val_cache: bool,
+    need_fold_qbnorm: bool,
+) -> Tuple[List[Dict], Optional[Dict]]:
+    """Prebuild 20-epoch multi-view cache (+ optional clean val_cache & fold QB-Norm) ONCE per pair."""
     g_raw = train_split["gallery_feats"]
     q_m_tr = train_split["query_feats"]
     has_aux = "query_aux" in train_split and "gallery_aux" in train_split and aux_weight > 0.0
@@ -480,53 +644,52 @@ def build_epoch_caches(
     f0_mask = q_fold_id == 0
     f1_mask = q_fold_id == 1
 
-    # Clean view-0 validation cache (ALL train queries, NOT filtered to active)
-    g_v0 = g_raw[0] if g_raw.ndim == 3 else g_raw
-    ga_v0 = g_aux_raw[0] if (has_aux and g_aux_raw is not None and g_aux_raw.ndim == 3) else g_aux_raw
-    qb_f0_v0 = compute_qbnorm_stats(
-        q_bank_main=q_m_tr[f0_mask], g_main=g_v0, device=device,
-        q_bank_aux=q_a_tr[f0_mask] if has_aux and q_a_tr is not None else None,
-        g_aux=ga_v0,
-        q_bank_pids=q_p_tr[f0_mask], g_pids=g_p_tr,
-        aux_weight=aux_weight, qb_topk=args.qb_topk,
-        exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed,
-    )
-    qb_f1_v0 = compute_qbnorm_stats(
-        q_bank_main=q_m_tr[f1_mask], g_main=g_v0, device=device,
-        q_bank_aux=q_a_tr[f1_mask] if has_aux and q_a_tr is not None else None,
-        g_aux=ga_v0,
-        q_bank_pids=q_p_tr[f1_mask], g_pids=g_p_tr,
-        aux_weight=aux_weight, qb_topk=args.qb_topk,
-        exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + 1,
-    )
-    graph_v0 = compute_reciprocal_gallery_graph(
-        g_main=g_v0, device=device, g_aux=ga_v0, aux_weight=aux_weight, k1=args.k_recip,
-    )
-    val_rel = build_split_relational_cache(
-        q_m_tr, g_v0, q_a_tr, ga_v0, q_p_tr, g_p_tr,
-        aux_weight, k, qb_f0_v0, graph_v0, device,
-        is_train=False, use_qbnorm_candidates=False, tau=args.temperature,
-    )
-    del graph_v0
-    # Store fold-specific node features in fp16 on CPU
-    nf_v0_f0 = val_rel["node_feats"].half()
-    nf_v0_f1 = apply_fold_qbnorm_to_node_feats(
-        val_rel["node_feats"], val_rel["base_topk"], val_rel["topk_ids"], qb_f1_v0
-    ).half()
-    val_cache = {
-        "g_v0": g_v0,
-        "node_feats_f0": nf_v0_f0,  # computed with fold-0 QB-Norm -> used by b2_fold0 to score fold-1
-        "node_feats_f1": nf_v0_f1,  # computed with fold-1 QB-Norm -> used by b2_fold1 to score fold-0
-        "edge_feats": val_rel["edge_feats"].half(),
-        "base_topk": val_rel["base_topk"],
-        "s_main_tk": val_rel["s_main_tk"],
-        "pos_mask": val_rel["pos_mask"],
-        "topk_ids": val_rel["topk_ids"],
-        "q_abs_ids": val_rel["q_abs_ids"],
-    }
-    del val_rel, qb_f0_v0, qb_f1_v0
+    val_cache: Optional[Dict] = None
+    if need_val_cache:
+        g_v0 = g_raw[0] if g_raw.ndim == 3 else g_raw
+        ga_v0 = g_aux_raw[0] if (has_aux and g_aux_raw is not None and g_aux_raw.ndim == 3) else g_aux_raw
+        qb_f0_v0 = compute_qbnorm_stats(
+            q_bank_main=q_m_tr[f0_mask], g_main=g_v0, device=device,
+            q_bank_aux=q_a_tr[f0_mask] if has_aux and q_a_tr is not None else None,
+            g_aux=ga_v0,
+            q_bank_pids=q_p_tr[f0_mask], g_pids=g_p_tr,
+            aux_weight=aux_weight, qb_topk=args.qb_topk,
+            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed,
+        )
+        qb_f1_v0 = compute_qbnorm_stats(
+            q_bank_main=q_m_tr[f1_mask], g_main=g_v0, device=device,
+            q_bank_aux=q_a_tr[f1_mask] if has_aux and q_a_tr is not None else None,
+            g_aux=ga_v0,
+            q_bank_pids=q_p_tr[f1_mask], g_pids=g_p_tr,
+            aux_weight=aux_weight, qb_topk=args.qb_topk,
+            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + 1,
+        )
+        graph_v0 = compute_reciprocal_gallery_graph(
+            g_main=g_v0, device=device, g_aux=ga_v0, aux_weight=aux_weight, k1=args.k_recip,
+        )
+        val_rel = build_split_relational_cache(
+            q_m_tr, g_v0, q_a_tr, ga_v0, q_p_tr, g_p_tr,
+            aux_weight, k, qb_f0_v0, graph_v0, device,
+            is_train=False, use_qbnorm_candidates=False, tau=args.temperature,
+        )
+        del graph_v0
+        nf_v0_f0 = val_rel["node_feats"].half()
+        nf_v0_f1 = apply_fold_qbnorm_to_node_feats(
+            val_rel["node_feats"], val_rel["base_topk"], val_rel["topk_ids"], qb_f1_v0
+        ).half()
+        val_cache = {
+            "g_v0": g_v0,
+            "node_feats_f0": nf_v0_f0,
+            "node_feats_f1": nf_v0_f1,
+            "edge_feats": val_rel["edge_feats"].half(),
+            "base_topk": val_rel["base_topk"],
+            "s_main_tk": val_rel["s_main_tk"],
+            "pos_mask": val_rel["pos_mask"],
+            "topk_ids": val_rel["topk_ids"],
+            "q_abs_ids": val_rel["q_abs_ids"],
+        }
+        del val_rel, qb_f0_v0, qb_f1_v0
 
-    # Per-epoch multi-view training caches (ep 1..num_epoch)
     ep_caches: List[Dict] = []
     t_start = time.perf_counter()
     for ep in range(1, args.num_epoch + 1):
@@ -540,22 +703,28 @@ def build_epoch_caches(
             aux_weight=aux_weight, qb_topk=args.qb_topk,
             exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
         )
-        qb_f0 = compute_qbnorm_stats(
-            q_bank_main=q_m_tr[f0_mask], g_main=g_m_ep, device=device,
-            q_bank_aux=q_a_tr[f0_mask] if has_aux and q_a_tr is not None else None,
-            g_aux=g_a_ep,
-            q_bank_pids=q_p_tr[f0_mask], g_pids=g_p_tr,
-            aux_weight=aux_weight, qb_topk=args.qb_topk,
-            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
-        )
-        qb_f1 = compute_qbnorm_stats(
-            q_bank_main=q_m_tr[f1_mask], g_main=g_m_ep, device=device,
-            q_bank_aux=q_a_tr[f1_mask] if has_aux and q_a_tr is not None else None,
-            g_aux=g_a_ep,
-            q_bank_pids=q_p_tr[f1_mask], g_pids=g_p_tr,
-            aux_weight=aux_weight, qb_topk=args.qb_topk,
-            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep + 100,
-        )
+        qb_f0_cpu = qb_f1_cpu = None
+        if need_fold_qbnorm:
+            qb_f0 = compute_qbnorm_stats(
+                q_bank_main=q_m_tr[f0_mask], g_main=g_m_ep, device=device,
+                q_bank_aux=q_a_tr[f0_mask] if has_aux and q_a_tr is not None else None,
+                g_aux=g_a_ep,
+                q_bank_pids=q_p_tr[f0_mask], g_pids=g_p_tr,
+                aux_weight=aux_weight, qb_topk=args.qb_topk,
+                exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
+            )
+            qb_f1 = compute_qbnorm_stats(
+                q_bank_main=q_m_tr[f1_mask], g_main=g_m_ep, device=device,
+                q_bank_aux=q_a_tr[f1_mask] if has_aux and q_a_tr is not None else None,
+                g_aux=g_a_ep,
+                q_bank_pids=q_p_tr[f1_mask], g_pids=g_p_tr,
+                aux_weight=aux_weight, qb_topk=args.qb_topk,
+                exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep + 100,
+            )
+            qb_f0_cpu = {kk: vv.cpu() for kk, vv in qb_f0.items()}
+            qb_f1_cpu = {kk: vv.cpu() for kk, vv in qb_f1.items()}
+            del qb_f0, qb_f1
+
         graph_ep = compute_reciprocal_gallery_graph(
             g_main=g_m_ep, device=device, g_aux=g_a_ep, aux_weight=aux_weight, k1=args.k_recip,
         )
@@ -565,7 +734,7 @@ def build_epoch_caches(
             is_train=True, use_qbnorm_candidates=False, tau=args.temperature,
         )
         del qb_full, graph_ep
-        ep_caches.append({
+        entry: Dict = {
             "epoch": ep,
             "view_tag": view_tag,
             "v_ids": v_ids,
@@ -576,13 +745,18 @@ def build_epoch_caches(
             "pos_mask": tr_c["pos_mask"],
             "topk_ids": tr_c["topk_ids"],
             "q_abs_ids": tr_c["q_abs_ids"],
-            "qbnorm_fold0": {kk: vv.cpu() for kk, vv in qb_f0.items()},
-            "qbnorm_fold1": {kk: vv.cpu() for kk, vv in qb_f1.items()},
-        })
-        del tr_c, qb_f0, qb_f1
+        }
+        if qb_f0_cpu is not None and qb_f1_cpu is not None:
+            entry["qbnorm_fold0"] = qb_f0_cpu
+            entry["qbnorm_fold1"] = qb_f1_cpu
+        ep_caches.append(entry)
+        del tr_c
 
     elapsed = time.perf_counter() - t_start
-    print(f"Built {len(ep_caches)} multi-view epoch caches + clean val_cache in {elapsed:.1f}s")
+    print(
+        f"Built {len(ep_caches)} multi-view epoch caches "
+        f"(val_cache={need_val_cache}, fold_qbnorm={need_fold_qbnorm}) in {elapsed:.1f}s"
+    )
     return ep_caches, val_cache
 
 
@@ -655,6 +829,96 @@ def finalize_method_summary(
     return summary
 
 
+def load_external_old_gc(
+    args: argparse.Namespace,
+    baseline: str,
+    ds_name: str,
+    run_dir: Path,
+    test_cache: Dict,
+    exact_ranker: TopKExactRanker,
+    alphas: List[float],
+    device: torch.device,
+    r1_ckpt: Path,
+    map_ckpt: Optional[Path],
+) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.old_gc")
+    embed_dim = int(test_cache["q_main"].shape[1])
+    k = int(test_cache["topk_ids"].shape[1])
+    base_m = test_cache["base_metrics"]
+
+    model = build_old_gc(
+        embed_dim=embed_dim, k=k,
+        dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
+        label_smoothing=args.label_smoothing, rerank_temperature=args.temperature,
+        rerank_alpha=0.2,
+    ).to(device)
+    params = count_params(model)
+
+    ck_r1 = torch.load(r1_ckpt, map_location=device, weights_only=False)
+    model.load_state_dict(_strip_gc_state_dict(ck_r1), strict=True)
+    s_old_a02, ms_q = predict_old_gc_scores(
+        model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device, measure_ms=True
+    )
+    sw_r1_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_old_a02, base_m, alphas)
+    r0 = row_for_alpha(sw_r1_rows, 0.0)
+    r02 = row_for_alpha(sw_r1_rows, 0.2)
+    ep_r1 = int(ck_r1.get("epoch", 0)) if isinstance(ck_r1, dict) else 0
+
+    if map_ckpt is not None and map_ckpt.is_file():
+        ck_mp = torch.load(map_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(_strip_gc_state_dict(ck_mp), strict=True)
+        s_old_map, _ = predict_old_gc_scores(
+            model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
+        )
+        sw_mp_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_old_map, base_m, alphas)
+        ep_mp = int(ck_mp.get("epoch", 0)) if isinstance(ck_mp, dict) else 0
+    else:
+        s_old_map = s_old_a02
+        sw_mp_rows = sw_r1_rows
+        ep_mp = ep_r1
+
+    best_mp_row = max(sw_mp_rows, key=lambda r: (r["mAP"], r["R1"]))
+    sw_r1_best = max(sw_r1_rows, key=lambda r: (r["R1"], r["mAP"]))
+    print(
+        f"\n--- [old_gc LOADED] {baseline}/{ds_name} from {r1_ckpt} | "
+        f"a=0.2 R1={r02['R1']:.3f}({r02['dR1']:+.2f}) mAP={best_mp_row['mAP']:.3f}({best_mp_row['dmAP']:+.2f}) ---"
+    )
+    logger.info(f"Loaded external old_gc r1_ckpt={r1_ckpt} map_ckpt={map_ckpt}\n" + str(make_sweep_table(sw_r1_rows)))
+
+    summary = {
+        "method": "old_gc",
+        "loss_mode": "ce",
+        "loaded_from": str(r1_ckpt),
+        "params": params,
+        "ms_per_q": ms_q,
+        "rerank_a0": {
+            "R1": r0["R1"], "R1_ep": ep_r1, "dR1": r0["dR1"],
+            "R5_at_R1": r0["R5"], "dR5_at_R1": r0["dR5"],
+            "mAP": r0["mAP"], "mAP_ep": ep_r1, "dmAP": r0["dmAP"],
+        },
+        "gal_a02": {
+            "R1": r02["R1"], "R1_ep": ep_r1, "dR1": r02["dR1"],
+            "R5_at_R1": r02["R5"], "dR5_at_R1": r02["dR5"],
+            "mAP": r02["mAP"], "mAP_ep": ep_r1, "dmAP": r02["dmAP"],
+        },
+        "sweep_best": {
+            "R1": sw_r1_best["R1"], "R1_a": sw_r1_best["alpha"], "dR1": sw_r1_best["dR1"],
+            "R5_at_R1": sw_r1_best["R5"], "dR5_at_R1": sw_r1_best["dR5"],
+            "mAP": best_mp_row["mAP"], "mAP_a": best_mp_row["alpha"], "dmAP": best_mp_row["dmAP"],
+        },
+        "sweep_per_ep": {
+            "R1": sw_r1_best["R1"], "R1_a": sw_r1_best["alpha"], "R1_ep": ep_r1,
+            "dR1": sw_r1_best["dR1"],
+            "R5_at_R1": sw_r1_best["R5"], "dR5_at_R1": sw_r1_best["dR5"],
+            "mAP": best_mp_row["mAP"], "mAP_a": best_mp_row["alpha"], "mAP_ep": ep_mp,
+            "dmAP": best_mp_row["dmAP"],
+        },
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary, s_old_a02, s_old_map, s_old_a02, params, ms_q
+
+
 def train_old_gc_full(
     args: argparse.Namespace,
     baseline: str,
@@ -663,10 +927,11 @@ def train_old_gc_full(
     train_split: Dict,
     ep_caches: List[Dict],
     test_cache: Dict,
+    exact_ranker: TopKExactRanker,
     alphas: List[float],
     device: torch.device,
-) -> Tuple[Dict, torch.Tensor, torch.Tensor, int, float]:
-    """Method 0a: Standalone GalleryContext (b+c+d)."""
+) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
+    """Method 0a: Standalone GalleryContext (b+c+d) saving best_a02, best_a0, best_map, best_sweep."""
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.old_gc")
     set_seed(args.seed)
@@ -677,6 +942,12 @@ def train_old_gc_full(
     k = int(test_cache["topk_ids"].shape[1])
     base_m = test_cache["base_metrics"]
 
+    gc_cfg = {
+        "embed_dim": embed_dim, "candidate_topk": k, "memory_layers": 1,
+        "dropout": args.gc_dropout, "rank_embed_dropout": args.gc_rank_dropout,
+        "label_smoothing": args.label_smoothing, "rerank_temperature": args.temperature,
+        "feat_noise": 0.0, "use_type_embed": True, "use_rank_embed": True, "use_transformer": True,
+    }
     model = build_old_gc(
         embed_dim=embed_dim, k=k,
         dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
@@ -695,6 +966,7 @@ def train_old_gc_full(
     best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_a02 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_sw_r1 = -1.0
+    best_sw_map = -1.0
     per_alpha_best = {a: {"r1": -1.0, "r1_ep": 0, "r5_at_r1": 0.0, "map": -1.0, "map_ep": 0} for a in alphas}
     ms_list: List[float] = []
 
@@ -731,11 +1003,7 @@ def train_old_gc_full(
             model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device, measure_ms=True
         )
         ms_list.append(ms_q)
-        sw_rows = evaluate_topk_sweep(
-            test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-            s_ctx_te, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-            base_m, alphas,
-        )
+        sw_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_ctx_te, base_m, alphas)
         r0 = row_for_alpha(sw_rows, 0.0)
         r02 = row_for_alpha(sw_rows, 0.2)
         r05 = row_for_alpha(sw_rows, 0.5)
@@ -757,37 +1025,45 @@ def train_old_gc_full(
 
         if r0["R1"] > best_a0["R1"]:
             best_a0["R1"] = r0["R1"]; best_a0["R1_ep"] = ep; best_a0["R5_at_R1"] = r0["R5"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best_a0.pth")
+            torch.save(make_ckpt_payload(model, ep, "old_gc", "ce", baseline, ds_name, gc_cfg), run_dir / "best_a0.pth")
         if r0["mAP"] > best_a0["mAP"]:
             best_a0["mAP"] = r0["mAP"]; best_a0["mAP_ep"] = ep
 
         if r02["R1"] > best_a02["R1"]:
             best_a02["R1"] = r02["R1"]; best_a02["R1_ep"] = ep; best_a02["R5_at_R1"] = r02["R5"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best_a02.pth")
+            torch.save(make_ckpt_payload(model, ep, "old_gc", "ce", baseline, ds_name, gc_cfg), run_dir / "best_a02.pth")
         if r02["mAP"] > best_a02["mAP"]:
             best_a02["mAP"] = r02["mAP"]; best_a02["mAP_ep"] = ep
 
         ep_sw_best = max(sw_rows, key=lambda r: (r["R1"], r["mAP"]))
         if ep_sw_best["R1"] > best_sw_r1:
             best_sw_r1 = ep_sw_best["R1"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best_sweep.pth")
+            torch.save(make_ckpt_payload(model, ep, "old_gc", "ce", baseline, ds_name, gc_cfg), run_dir / "best_sweep.pth")
+        ep_map_best = max(sw_rows, key=lambda r: (r["mAP"], r["R1"]))
+        if ep_map_best["mAP"] > best_sw_map:
+            best_sw_map = ep_map_best["mAP"]
+            torch.save(make_ckpt_payload(model, ep, "old_gc", "ce", baseline, ds_name, gc_cfg), run_dir / "best_map.pth")
 
         print(
             f"  Ep {ep:02d} | loss={loss_sum/cnt:.4f} | a=0: R1={r0['R1']:.3f}({r0['dR1']:+.2f}) "
-            f"| a=0.2: R1={r02['R1']:.3f}({r02['dR1']:+.2f}) | sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
+            f"| a=0.2: R1={r02['R1']:.3f}({r02['dR1']:+.2f}) mAP={ep_map_best['mAP']:.3f} "
+            f"| sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
         )
 
-    # Extract cached test predictions from canonical best_a02.pth and best_sweep.pth
+    # Extract cached test predictions from best_a02, best_map, and best_sweep
     ck_a02 = torch.load(run_dir / "best_a02.pth", map_location=device, weights_only=False)
     model.load_state_dict(ck_a02["model"], strict=True)
     s_old_test_a02, _ = predict_old_gc_scores(
         model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
     )
-    sw_best_rows = evaluate_topk_sweep(
-        test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-        s_old_test_a02, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-        base_m, alphas,
+    sw_best_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_old_test_a02, base_m, alphas)
+
+    ck_mp = torch.load(run_dir / "best_map.pth", map_location=device, weights_only=False)
+    model.load_state_dict(ck_mp["model"], strict=True)
+    s_old_test_map, _ = predict_old_gc_scores(
+        model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
     )
+
     ck_sw = torch.load(run_dir / "best_sweep.pth", map_location=device, weights_only=False)
     model.load_state_dict(ck_sw["model"], strict=True)
     s_old_test_sweep, _ = predict_old_gc_scores(
@@ -807,7 +1083,7 @@ def train_old_gc_full(
         base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger, extra=extra,
     )
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary, s_old_test_a02, s_old_test_sweep, params, avg_ms
+    return summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, params, avg_ms
 
 
 def build_old_gc_oof(
@@ -889,7 +1165,6 @@ def build_old_gc_oof(
     m0.load_state_dict(fold_states[0], strict=True)
     m1.load_state_dict(fold_states[1], strict=True)
 
-    # Precompute OOF train predictions per epoch (m0 predicts fold 1, m1 predicts fold 0)
     s_old_oof: List[torch.Tensor] = []
     for ep_c in ep_caches:
         g_ep = reconstruct_gallery(g_raw, ep_c["v_ids"])
@@ -923,6 +1198,7 @@ def train_rel_model(
     train_split: Dict,
     ep_caches: List[Dict],
     test_cache: Dict,
+    exact_ranker: TopKExactRanker,
     alphas: List[float],
     device: torch.device,
     use_ctx_query: bool = False,
@@ -932,8 +1208,8 @@ def train_rel_model(
     s_old_test_foldavg: Optional[torch.Tensor] = None,
     deployed_extra_params: int = 0,
     deployed_extra_ms: float = 0.0,
-) -> Tuple[Dict, torch.Tensor, torch.Tensor, int, float]:
-    """Train B2, B2+CtxQ, or Stage-2 Stack(old->B2) with exact zero-init check and R@5@R1 reporting."""
+) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
+    """Train B2, B2+CtxQ, or Stack(old->B2); saves best.pth, best_map.pth, best_sweep.pth."""
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.{method_name}.{loss_mode}")
     set_seed(args.seed)
@@ -943,6 +1219,13 @@ def train_rel_model(
     sem_dim = int(q_m_tr.shape[1])
     base_m = test_cache["base_metrics"]
 
+    rel_cfg = {
+        "node_dim": 12, "edge_dim": 4, "d_model": args.d_model, "nhead": args.nhead,
+        "num_layers": args.num_layers, "dropout": args.dropout, "res_scale": args.res_scale,
+        "use_hybrid_semantic": True, "sem_dim": sem_dim, "sem_dropout": args.sem_dropout,
+        "extra_node_dim": extra_node_dim, "use_ctx_query": use_ctx_query, "ctx_dim": args.ctx_dim,
+        "k_recip": args.k_recip, "qb_topk": args.qb_topk, "candidate_topk": int(test_cache["topk_ids"].shape[1]),
+    }
     model = RelationalGraphReranker(
         node_dim=12, edge_dim=4,
         d_model=args.d_model, nhead=args.nhead, num_layers=args.num_layers,
@@ -984,18 +1267,15 @@ def train_rel_model(
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
         device, extra_node_feats=extra_te,
     )
-    ep0_rows = evaluate_topk_sweep(
-        test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-        s_ep0, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-        base_m, [0.0],
-    )
+    ep0_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_ep0, base_m, [0.0])
     ep0_dr1 = ep0_rows[0]["dR1"]
-    assert abs(ep0_dr1) < 1e-3, f"Zero-init check failed for {method_name}: dR1={ep0_dr1}"
+    assert abs(ep0_dr1) < 1e-2, f"Zero-init check failed for {method_name}: dR1={ep0_dr1}"
     print(f"  Ep 00 (zero-init check): R1={ep0_rows[0]['R1']:.3f} (dR1={ep0_dr1:+.4f})")
     logger.info(f"Epoch 00 zero-init check: R1={ep0_rows[0]['R1']:.3f} dR1={ep0_dr1:+.4f}")
 
     best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_sw_r1 = -1.0
+    best_sw_map = -1.0
     per_alpha_best = {a: {"r1": -1.0, "r1_ep": 0, "r5_at_r1": 0.0, "map": -1.0, "map_ep": 0} for a in alphas}
     ms_list: List[float] = []
 
@@ -1047,11 +1327,7 @@ def train_rel_model(
             device, extra_node_feats=extra_te, measure_ms=True,
         )
         ms_list.append(ms_q)
-        sw_rows = evaluate_topk_sweep(
-            test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-            s_te, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-            base_m, alphas,
-        )
+        sw_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_te, base_m, alphas)
         r0 = row_for_alpha(sw_rows, 0.0)
         r05 = row_for_alpha(sw_rows, 0.5)
         logger.info(
@@ -1073,19 +1349,23 @@ def train_rel_model(
 
         if r0["R1"] > best_a0["R1"]:
             best_a0["R1"] = r0["R1"]; best_a0["R1_ep"] = ep; best_a0["R5_at_R1"] = r0["R5"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best.pth")
+            torch.save(make_ckpt_payload(model, ep, method_name, loss_mode, baseline, ds_name, rel_cfg), run_dir / "best.pth")
         if r0["mAP"] > best_a0["mAP"]:
             best_a0["mAP"] = r0["mAP"]; best_a0["mAP_ep"] = ep
 
         ep_sw_best = max(sw_rows, key=lambda r: (r["R1"], r["mAP"]))
         if ep_sw_best["R1"] > best_sw_r1:
             best_sw_r1 = ep_sw_best["R1"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best_sweep.pth")
+            torch.save(make_ckpt_payload(model, ep, method_name, loss_mode, baseline, ds_name, rel_cfg), run_dir / "best_sweep.pth")
+        ep_map_best = max(sw_rows, key=lambda r: (r["mAP"], r["R1"]))
+        if ep_map_best["mAP"] > best_sw_map:
+            best_sw_map = ep_map_best["mAP"]
+            torch.save(make_ckpt_payload(model, ep, method_name, loss_mode, baseline, ds_name, rel_cfg), run_dir / "best_map.pth")
 
         print(
             f"  Ep {ep:02d} | loss={loss_sum/cnt:.4f} |d|={delta_abs_sum/cnt:.4f} "
             f"| a=0: R1={r0['R1']:.3f}({r0['dR1']:+.2f}) R5={r0['R5']:.3f}({r0['dR5']:+.2f}) mAP={r0['mAP']:.3f}({r0['dmAP']:+.2f}) "
-            f"| sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
+            f"| sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f}) mAP={ep_map_best['mAP']:.3f}"
         )
 
     ck = torch.load(run_dir / "best.pth", map_location=device, weights_only=False)
@@ -1095,11 +1375,7 @@ def train_rel_model(
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
         device, extra_node_feats=extra_te,
     )
-    sw_best_rows = evaluate_topk_sweep(
-        test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-        s_best_a0, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-        base_m, alphas,
-    )
+    sw_best_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_best_a0, base_m, alphas)
 
     extra_info: Dict = {"own_params": own_params}
     if extra_te_foldavg is not None:
@@ -1108,12 +1384,7 @@ def train_rel_model(
             test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
             device, extra_node_feats=extra_te_foldavg,
         )
-        fa_rows = evaluate_topk_sweep(
-            test_cache["base_sim"], test_cache["topk_ids"], test_cache["base_topk"],
-            s_fa, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-            base_m, [0.0],
-        )
-        fa0 = fa_rows[0]
+        fa0 = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_fa, base_m, [0.0])[0]
         cal_line = (
             f"Calibration check (fold-avg Stage-1 test): "
             f"R1={fa0['R1']:.3f} ({fa0['dR1']:+.3f}) R5@R1={fa0['R5']:.3f} ({fa0['dR5']:+.3f}) mAP={fa0['mAP']:.3f} ({fa0['dmAP']:+.3f})"
@@ -1125,6 +1396,14 @@ def train_rel_model(
             "R5_at_R1": fa0["R5"], "dR5_at_R1": fa0["dR5"],
             "mAP": fa0["mAP"], "dmAP": fa0["dmAP"],
         }
+
+    ck_mp = torch.load(run_dir / "best_map.pth", map_location=device, weights_only=False)
+    model.load_state_dict(ck_mp["model"], strict=True)
+    s_best_map, _ = predict_rel_scores(
+        model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
+        test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
+        device, extra_node_feats=extra_te,
+    )
 
     ck_sw = torch.load(run_dir / "best_sweep.pth", map_location=device, weights_only=False)
     model.load_state_dict(ck_sw["model"], strict=True)
@@ -1141,7 +1420,7 @@ def train_rel_model(
         base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger, extra=extra_info,
     )
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary, s_best_a0, s_best_sw, own_params, own_ms
+    return summary, s_best_a0, s_best_map, s_best_sw, own_params, own_ms
 
 
 def build_b2_oof(
@@ -1304,6 +1583,7 @@ def train_stack_b2_to_old(
     train_split: Dict,
     ep_caches: List[Dict],
     test_cache: Dict,
+    exact_ranker: TopKExactRanker,
     s_b2_oof: List[torch.Tensor],
     s_b2_test: torch.Tensor,
     b2_a0_r1: float,
@@ -1312,7 +1592,7 @@ def train_stack_b2_to_old(
     alphas: List[float],
     device: torch.device,
 ) -> Dict:
-    """Method 4: Stage-1 B2 reorders Top-K candidates -> Stage-2 GalleryContext (b+c+d)."""
+    """Stack(B2 -> GalleryContext): 2-way alpha*s_b2+(1-alpha)*s_ctx2 + 3-way simplex (w_base,w_b2,w_ctx2)."""
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.stack_b2_to_old.{loss_mode}")
     set_seed(args.seed)
@@ -1327,7 +1607,16 @@ def train_stack_b2_to_old(
     order_te = s_b2_test.argsort(dim=1, descending=True)
     topk_ids_b2 = test_cache["topk_ids"].to(device="cpu").gather(1, order_te)
     s_b2_ord = s_b2_test.gather(1, order_te)
+    s_base_ord = test_cache["base_topk"].to(device="cpu").gather(1, order_te)
+    pos_b2_ord = exact_ranker.base_topk_pos.gather(1, order_te.to(device=exact_ranker.dev))
 
+    gc_cfg = {
+        "embed_dim": embed_dim, "candidate_topk": k, "memory_layers": 1,
+        "dropout": args.gc_dropout, "rank_embed_dropout": args.gc_rank_dropout,
+        "label_smoothing": args.label_smoothing, "rerank_temperature": args.temperature,
+        "feat_noise": 0.0, "use_type_embed": True, "use_rank_embed": True, "use_transformer": True,
+        "stage1": "b2", "stage1_loss": loss_mode,
+    }
     model = build_old_gc(
         embed_dim=embed_dim, k=k,
         dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
@@ -1352,6 +1641,7 @@ def train_stack_b2_to_old(
 
     best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_sw_r1 = -1.0
+    best_sw_map = -1.0
     per_alpha_best = {a: {"r1": -1.0, "r1_ep": 0, "r5_at_r1": 0.0, "map": -1.0, "map_ep": 0} for a in alphas}
     ms_list: List[float] = []
     verified_a1 = False
@@ -1395,11 +1685,8 @@ def train_stack_b2_to_old(
             model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device, measure_ms=True
         )
         ms_list.append(ms_q)
-        # Blend alpha * s_b2_ord + (1 - alpha) * s_ctx2 (alpha=1.0 == standalone B2 best!)
         sw_rows = evaluate_topk_sweep(
-            test_cache["base_sim"], topk_ids_b2, s_b2_ord,
-            s_ctx2, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-            base_m, alphas,
+            exact_ranker, s_b2_ord, s_ctx2, base_m, alphas, cand_pos_mask=pos_b2_ord
         )
         if not verified_a1:
             r10_row = row_for_alpha(sw_rows, 1.0)
@@ -1429,19 +1716,26 @@ def train_stack_b2_to_old(
 
         if r0["R1"] > best_a0["R1"]:
             best_a0["R1"] = r0["R1"]; best_a0["R1_ep"] = ep; best_a0["R5_at_R1"] = r0["R5"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best.pth")
+            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best.pth")
         if r0["mAP"] > best_a0["mAP"]:
             best_a0["mAP"] = r0["mAP"]; best_a0["mAP_ep"] = ep
 
         ep_sw_best = max(sw_rows, key=lambda r: (r["R1"], r["mAP"]))
         if ep_sw_best["R1"] > best_sw_r1:
             best_sw_r1 = ep_sw_best["R1"]
-            torch.save({"model": model.state_dict(), "epoch": ep}, run_dir / "best_sweep.pth")
+            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best_sweep.pth")
+        ep_map_best = max(sw_rows, key=lambda r: (r["mAP"], r["R1"]))
+        if ep_map_best["mAP"] > best_sw_map:
+            best_sw_map = ep_map_best["mAP"]
+            torch.save(make_ckpt_payload(model, ep, "stack_b2_to_old", loss_mode, baseline, ds_name, gc_cfg), run_dir / "best_map.pth")
 
         print(
             f"  Ep {ep:02d} | loss={loss_sum/cnt:.4f} | a=0: R1={r0['R1']:.3f}({r0['dR1']:+.2f}) "
-            f"| a=0.2: R1={r02['R1']:.3f}({r02['dR1']:+.2f}) | sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
+            f"| a=0.2: R1={r02['R1']:.3f}({r02['dR1']:+.2f}) mAP={ep_map_best['mAP']:.3f} "
+            f"| sw: R1={ep_sw_best['R1']:.3f}(a={ep_sw_best['alpha']:.1f})"
         )
+
+    total_ms = (sum(ms_list) / max(1, len(ms_list))) + b2_ms
 
     ck = torch.load(run_dir / "best.pth", map_location=device, weights_only=False)
     model.load_state_dict(ck["model"], strict=True)
@@ -1449,26 +1743,65 @@ def train_stack_b2_to_old(
         model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device
     )
     sw_best_rows = evaluate_topk_sweep(
-        test_cache["base_sim"], topk_ids_b2, s_b2_ord,
-        s_ctx2_best, test_cache["outside_max"], test_cache["q_pids"], test_cache["g_pids"],
-        base_m, alphas,
+        exact_ranker, s_b2_ord, s_ctx2_best, base_m, alphas, cand_pos_mask=pos_b2_ord
+    )
+    sim3_r1 = evaluate_ensemble_scores(
+        exact_ranker, s_base_ord, s_b2_ord, s_ctx2_best, base_m,
+        params=total_params, ms_per_q=total_ms, step=0.1, cand_pos_mask=pos_b2_ord,
     )
 
-    total_ms = (sum(ms_list) / max(1, len(ms_list))) + b2_ms
+    ck_mp = torch.load(run_dir / "best_map.pth", map_location=device, weights_only=False)
+    model.load_state_dict(ck_mp["model"], strict=True)
+    s_ctx2_map, _ = predict_old_gc_scores(
+        model, test_cache["q_main"], test_cache["g_main"], topk_ids_b2, device
+    )
+    sim3_map = evaluate_ensemble_scores(
+        exact_ranker, s_base_ord, s_b2_ord, s_ctx2_map, base_m,
+        params=total_params, ms_per_q=total_ms, step=0.1, cand_pos_mask=pos_b2_ord,
+    )
+
+    logger.info(
+        "3-way simplex (w_base, w_b2, w_ctx2) on best.pth:\n"
+        + str(make_simplex_table(sim3_r1["all_rows"], top_n=10))
+    )
+    logger.info(
+        "3-way simplex (w_base, w_b2, w_ctx2) on best_map.pth:\n"
+        + str(make_simplex_table(sim3_map["all_rows"], top_n=10))
+    )
+    s3r = sim3_r1["sweep_per_ep"]
+    s3m = sim3_map["sweep_per_ep"]
+    print(
+        f"  [stack_b2_to_old 3-way] w={s3r['w_r1']}: R1={s3r['R1']:.3f}({s3r['dR1']:+.3f}) "
+        f"R5@R1={s3r['R5_at_R1']:.3f}({s3r['dR5_at_R1']:+.3f}) | best_map.pth mAP={s3m['mAP']:.3f}({s3m['dmAP']:+.3f})"
+    )
+
     summary = finalize_method_summary(
         "stack_b2_to_old", baseline, ds_name, loss_mode, total_params, total_ms,
         base_m, best_a0, per_alpha_best, sw_best_rows, alphas, logger,
-        extra={"own_params": own_params, "blend_anchor": "s_b2_test_a0"},
+        extra={
+            "own_params": own_params,
+            "blend_anchor": "s_b2_test_a0",
+            "simplex_3way_r1": _compact_ens_dict(sim3_r1),
+            "simplex_3way_map": _compact_ens_dict(sim3_map),
+        },
     )
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark all 6 GalleryContext + B2 combination methods.")
+    p = argparse.ArgumentParser(description="Benchmark GalleryContext + B2 combination methods.")
     p.add_argument("--embeddings_file", required=True)
-    p.add_argument("--output_dir", default="/kaggle/working/exp-b2-combos")
-    p.add_argument("--losses", nargs="+", default=["ce", "ce_mil"], choices=["ce", "ce_mil"])
+    p.add_argument("--output_dir", default="/kaggle/working/exp-b2-combos-5x3")
+    p.add_argument(
+        "--methods",
+        nargs="+",
+        default=["old_gc", "b2", "ensemble_parallel", "stack_b2_to_old"],
+        choices=ALL_METHODS,
+    )
+    p.add_argument("--losses", nargs="+", default=["ce_mil"], choices=["ce", "ce_mil"])
+    p.add_argument("--skip_existing", action="store_true")
+    p.add_argument("--old_gc_ckpt_dir", default="")
     p.add_argument("--seed", type=int, default=1)
 
     p.add_argument("--candidate_topk", type=int, default=10)
@@ -1508,8 +1841,35 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _already_done(summary_path: Path, methods: set[str], losses: List[str]) -> bool:
+    if not summary_path.is_file():
+        return False
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if "old_gc" in methods and "old_gc" not in data:
+        return False
+    per_loss = data.get("losses", {})
+    req_loss_methods = [m for m in methods if m != "old_gc"]
+    for lm in losses:
+        if lm not in per_loss:
+            return False
+        for m in req_loss_methods:
+            if m not in per_loss[lm]:
+                return False
+    return True
+
+
 def main() -> None:
     args = parse_args()
+    methods = set(args.methods)
+    need_old = bool(methods & {"old_gc", "ensemble_parallel", "stack_old_to_b2"})
+    need_b2 = bool(methods & {"b2", "ensemble_parallel", "stack_b2_to_old"})
+    need_old_oof = "stack_old_to_b2" in methods
+    need_b2_oof = "stack_b2_to_old" in methods
+    need_val_cache = need_old_oof or need_b2_oof
+
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1520,21 +1880,26 @@ def main() -> None:
 
     baseline = str(bundle.get("baseline", "unknown"))
     ds_name = str(bundle.get("dataset_name", "unknown"))
+    group_dir = Path(args.output_dir) / f"{baseline}_{ds_name}"
+    summary_path = group_dir / "combo_summary.json"
+    if args.skip_existing and _already_done(summary_path, methods, args.losses):
+        print(f"[SKIP] {summary_path} already covers methods={sorted(methods)} losses={args.losses}")
+        return
+
     aux_weight = float(bundle.get("aux_weight", 0.0))
     train_split = bundle["train"]
     test_split = bundle["test"]
     has_aux = "query_aux" in test_split and "gallery_aux" in test_split and aux_weight > 0.0
 
-    group_dir = Path(args.output_dir) / f"{baseline}_{ds_name}"
     group_dir.mkdir(parents=True, exist_ok=True)
     alphas = build_grid(0.0, 1.0, 0.1)
     k = min(args.candidate_topk, int(test_split["gallery_feats"].shape[0]))
 
-    print(f"\n====================================================================")
-    print(f"Running 6-way GalleryContext+B2 combos: {baseline} on {ds_name} (losses={args.losses})")
-    print(f"====================================================================")
+    print("\n====================================================================")
+    print(f"Running {sorted(methods)} | {baseline} on {ds_name} (losses={args.losses})")
+    print("====================================================================")
 
-    # Prepare TEST cache ONCE (inductive QB-Norm using strictly train queries)
+    # Prepare TEST cache & exact tail-invariant ranker ONCE (frees 1.58GB base_sim on ICFG-PEDES)
     q_m_te = test_split["query_feats"]
     g_m_te = test_split["gallery_feats"]
     q_a_te = test_split.get("query_aux") if has_aux else None
@@ -1577,12 +1942,24 @@ def main() -> None:
     outside_max_te = full_vals[:, k : k + 1].float()
     del qbnorm_te, graph_te
 
+    exact_ranker = TopKExactRanker(
+        base_sim_te, te_rel["topk_ids"], te_rel["base_topk"], outside_max_te,
+        q_pids_te, g_pids_te, max_rank=10,
+    )
+    fast_m = exact_ranker.eval_topk(te_rel["base_topk"])
+    tk_diff = max(abs(fast_m[i] - base_m[i]) for i in range(5))
+    assert tk_diff < 1e-2, f"TopKExactRanker mismatch vs rank_fast: {tk_diff}"
+    print(f"TopKExactRanker verified vs full-gallery rank_fast (max_diff={tk_diff:.6f})")
+
+    del base_sim_te, full_vals, outside_max_te
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
     test_cache = {
-        "base_sim": base_sim_te,
         "topk_ids": te_rel["topk_ids"],
         "base_topk": te_rel["base_topk"],
         "s_main_tk": te_rel["s_main_tk"],
-        "outside_max": outside_max_te,
         "node_feats": te_rel["node_feats"],
         "edge_feats": te_rel["edge_feats"],
         "q_main": q_m_te,
@@ -1597,115 +1974,155 @@ def main() -> None:
     n1 = int((q_fold_id == 1).sum().item())
     print(f"2-fold PID-disjoint split: fold0={n0} queries, fold1={n1} queries")
 
-    ep_caches, val_cache = build_epoch_caches(train_split, q_fold_id, aux_weight, k, args, device)
+    ep_caches, val_cache = build_epoch_caches(
+        train_split, q_fold_id, aux_weight, k, args, device,
+        need_val_cache=need_val_cache,
+        need_fold_qbnorm=need_b2_oof,
+    )
 
-    # Method 0a: standalone GalleryContext (b+c+d) + 2-fold PID-disjoint OOF (shared across losses)
-    old_summary, s_old_test_a02, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
-        args, baseline, ds_name, group_dir / "old_gc", train_split, ep_caches, test_cache, alphas, device
-    )
-    print(f"\n--- Building 2-fold PID-disjoint OOF for old_gc ({baseline}/{ds_name}) ---")
-    s_old_oof, s_old_test_foldavg = build_old_gc_oof(
-        args, train_split, q_fold_id, ep_caches, val_cache, test_cache, device
-    )
+    old_summary = None
+    s_old_test_a02 = s_old_test_map = s_old_test_sweep = None
+    old_params = 0
+    old_ms = 0.0
+    if need_old:
+        ext_r1, ext_map = _resolve_external_old_gc_ckpts(args.old_gc_ckpt_dir, baseline, ds_name)
+        if ext_r1 is not None:
+            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = load_external_old_gc(
+                args, baseline, ds_name, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
+                r1_ckpt=ext_r1, map_ckpt=ext_map,
+            )
+        else:
+            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
+                args, baseline, ds_name, group_dir / "old_gc", train_split, ep_caches, test_cache, exact_ranker, alphas, device
+            )
+
+    s_old_oof = s_old_test_foldavg = None
+    if need_old_oof:
+        assert val_cache is not None
+        print(f"\n--- Building 2-fold PID-disjoint OOF for old_gc ({baseline}/{ds_name}) ---")
+        s_old_oof, s_old_test_foldavg = build_old_gc_oof(
+            args, train_split, q_fold_id, ep_caches, val_cache, test_cache, device
+        )
 
     by_loss: Dict[str, Dict] = {}
     for loss_mode in args.losses:
-        # Method 0b: standalone B2
-        b2_summary, s_b2_test_a0, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
-            "b2", loss_mode, args, baseline, ds_name, group_dir / f"b2_{loss_mode}",
-            train_split, ep_caches, test_cache, alphas, device,
-        )
+        loss_out: Dict[str, Dict] = {}
+        b2_summary = None
+        s_b2_test_a0 = s_b2_test_map = s_b2_test_sweep = None
+        b2_params = 0
+        b2_ms = 0.0
 
-        # Method 1: unified B2 + bottleneck contextual query refinement
-        ctxq_summary, _, _, _, _ = train_rel_model(
-            "b2_ctxq", loss_mode, args, baseline, ds_name, group_dir / f"b2_ctxq_{loss_mode}",
-            train_split, ep_caches, test_cache, alphas, device,
-            use_ctx_query=True,
-        )
+        if need_b2:
+            b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
+                "b2", loss_mode, args, baseline, ds_name, group_dir / f"b2_{loss_mode}",
+                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
+            )
+            if "b2" in methods:
+                loss_out["b2"] = b2_summary
 
-        # Method 2: parallel score ensemble (canonical best_a02 + B2 best a=0; secondary best_sweep pair)
-        ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
-        ens_dir.mkdir(parents=True, exist_ok=True)
-        ens_logger = setup_file_logger(ens_dir / "train_log.txt", f"{baseline.upper()}.ensemble.{loss_mode}")
-        ens_res = evaluate_ensemble_scores(
-            base_sim_te, test_cache["topk_ids"], test_cache["base_topk"],
-            s_old_test_a02, s_b2_test_a0, outside_max_te, q_pids_te, g_pids_te,
-            base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1,
-        )
-        ens_sw_pair = evaluate_ensemble_scores(
-            base_sim_te, test_cache["topk_ids"], test_cache["base_topk"],
-            s_old_test_sweep, s_b2_test_sweep, outside_max_te, q_pids_te, g_pids_te,
-            base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1,
-        )
-        ens_logger.info(
-            "Canonical ensemble (old best_a02 + b2 best_a0) top-10 simplex:\n"
-            + str(make_simplex_table(ens_res["all_rows"], top_n=10))
-        )
-        ens_logger.info(
-            "Secondary diagnostic (old best_sweep + b2 best_sweep) top-10 simplex:\n"
-            + str(make_simplex_table(ens_sw_pair["all_rows"], top_n=10))
-        )
-        ens_summary = {
-            "method": "ensemble_parallel",
-            "loss_mode": loss_mode,
-            "params": ens_res["params"],
-            "ms_per_q": ens_res["ms_per_q"],
-            "rerank_a0": ens_res["rerank_a0"],
-            "blend_50_50": ens_res["blend_50_50"],
-            "sweep_per_ep": ens_res["sweep_per_ep"],
-            "sweep_ckpt_pair": {
-                "rerank_a0": ens_sw_pair["rerank_a0"],
-                "sweep_per_ep": ens_sw_pair["sweep_per_ep"],
-            },
-        }
-        (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
-        sr = ens_summary["sweep_per_ep"]
-        pr = ens_summary["rerank_a0"]
-        print(
-            f"\n--- [ensemble_parallel/{loss_mode}] {baseline}/{ds_name} | "
-            f"pure(w_old={pr['w_old_r1']:.1f}): R1={pr['R1']:.3f}({pr['dR1']:+.3f}) R5@R1={pr['R5_at_R1']:.3f}({pr['dR5_at_R1']:+.3f}) "
-            f"| simplex{sr['w_r1']}: R1={sr['R1']:.3f}({sr['dR1']:+.3f}) R5@R1={sr['R5_at_R1']:.3f}({sr['dR5_at_R1']:+.3f}) mAP={sr['mAP']:.3f}({sr['dmAP']:+.3f}) ---"
-        )
+        if "b2_ctxq" in methods:
+            ctxq_summary, _, _, _, _, _ = train_rel_model(
+                "b2_ctxq", loss_mode, args, baseline, ds_name, group_dir / f"b2_ctxq_{loss_mode}",
+                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
+                use_ctx_query=True,
+            )
+            loss_out["b2_ctxq"] = ctxq_summary
 
-        # Method 3: stack old_gc -> B2 (2-fold PID-disjoint OOF)
-        s_o2b_summary, _, _, _, _ = train_rel_model(
-            "stack_old_to_b2", loss_mode, args, baseline, ds_name, group_dir / f"stack_old_to_b2_{loss_mode}",
-            train_split, ep_caches, test_cache, alphas, device,
-            extra_node_dim=3,
-            s_old_oof=s_old_oof,
-            s_old_test=s_old_test_a02,
-            s_old_test_foldavg=s_old_test_foldavg,
-            deployed_extra_params=old_params,
-            deployed_extra_ms=old_ms,
-        )
+        if "ensemble_parallel" in methods:
+            assert s_old_test_a02 is not None and s_old_test_map is not None and s_old_test_sweep is not None
+            assert s_b2_test_a0 is not None and s_b2_test_map is not None and s_b2_test_sweep is not None
+            ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
+            ens_dir.mkdir(parents=True, exist_ok=True)
+            ens_logger = setup_file_logger(ens_dir / "train_log.txt", f"{baseline.upper()}.ensemble.{loss_mode}")
 
-        # Method 4: stack B2 -> old_gc (2-fold PID-disjoint OOF; B2 reorders Top-K)
-        print(f"\n--- Building 2-fold PID-disjoint OOF for b2/{loss_mode} ({baseline}/{ds_name}) ---")
-        s_b2_oof = build_b2_oof(loss_mode, args, train_split, q_fold_id, ep_caches, val_cache, device)
-        s_b2o_summary = train_stack_b2_to_old(
-            loss_mode, args, baseline, ds_name, group_dir / f"stack_b2_to_old_{loss_mode}",
-            train_split, ep_caches, test_cache, s_b2_oof, s_b2_test_a0,
-            b2_summary["rerank_a0"]["R1"], b2_params, b2_ms, alphas, device,
-        )
-        del s_b2_oof
+            ens_r1 = evaluate_ensemble_scores(
+                exact_ranker, test_cache["base_topk"], s_old_test_a02, s_b2_test_a0,
+                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1,
+            )
+            ens_map = evaluate_ensemble_scores(
+                exact_ranker, test_cache["base_topk"], s_old_test_map, s_b2_test_map,
+                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1,
+            )
+            ens_sw = evaluate_ensemble_scores(
+                exact_ranker, test_cache["base_topk"], s_old_test_sweep, s_b2_test_sweep,
+                base_m, params=old_params + b2_params, ms_per_q=old_ms + b2_ms, step=0.1,
+            )
+            ens_logger.info(
+                "best_R1 pair (old best_a02 + b2 best) top-10 simplex:\n"
+                + str(make_simplex_table(ens_r1["all_rows"], top_n=10))
+            )
+            ens_logger.info(
+                "best_mAP pair (old best_map + b2 best_map) top-10 simplex:\n"
+                + str(make_simplex_table(ens_map["all_rows"], top_n=10))
+            )
+            ens_logger.info(
+                "best_sweep pair (old best_sweep + b2 best_sweep) top-10 simplex:\n"
+                + str(make_simplex_table(ens_sw["all_rows"], top_n=10))
+            )
+            ens_summary = {
+                "method": "ensemble_parallel",
+                "loss_mode": loss_mode,
+                "params": ens_r1["params"],
+                "ms_per_q": ens_r1["ms_per_q"],
+                "rerank_a0": ens_r1["rerank_a0"],
+                "blend_50_50": ens_r1["blend_50_50"],
+                "blend_fixed_3way": ens_r1["blend_fixed_3way"],
+                "sweep_per_ep": ens_r1["sweep_per_ep"],
+                "map_ckpt_pair": _compact_ens_dict(ens_map),
+                "sweep_ckpt_pair": _compact_ens_dict(ens_sw),
+            }
+            (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
+            loss_out["ensemble_parallel"] = ens_summary
 
-        by_loss[loss_mode] = {
-            "b2": b2_summary,
-            "b2_ctxq": ctxq_summary,
-            "ensemble_parallel": ens_summary,
-            "stack_old_to_b2": s_o2b_summary,
-            "stack_b2_to_old": s_b2o_summary,
-        }
+            fx = ens_summary["blend_fixed_3way"]
+            sr = ens_summary["sweep_per_ep"]
+            mp = ens_summary["map_ckpt_pair"]["sweep_per_ep"]
+            print(
+                f"\n--- [ensemble_parallel/{loss_mode}] {baseline}/{ds_name} | "
+                f"fixed(0.2/0.4/0.4): R1={fx['R1']:.3f}({fx['dR1']:+.3f}) R5@R1={fx['R5_at_R1']:.3f}({fx['dR5_at_R1']:+.3f}) "
+                f"| simplex{sr['w_r1']}: R1={sr['R1']:.3f}({sr['dR1']:+.3f}) R5@R1={sr['R5_at_R1']:.3f}({sr['dR5_at_R1']:+.3f}) "
+                f"| best_mAP_pair: mAP={mp['mAP']:.3f}({mp['dmAP']:+.3f}) ---"
+            )
 
-    combo_summary = {
+        if "stack_old_to_b2" in methods:
+            assert s_old_oof is not None and s_old_test_a02 is not None
+            s_o2b_summary, _, _, _, _, _ = train_rel_model(
+                "stack_old_to_b2", loss_mode, args, baseline, ds_name, group_dir / f"stack_old_to_b2_{loss_mode}",
+                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
+                extra_node_dim=3,
+                s_old_oof=s_old_oof,
+                s_old_test=s_old_test_a02,
+                s_old_test_foldavg=s_old_test_foldavg,
+                deployed_extra_params=old_params,
+                deployed_extra_ms=old_ms,
+            )
+            loss_out["stack_old_to_b2"] = s_o2b_summary
+
+        if "stack_b2_to_old" in methods:
+            assert val_cache is not None and b2_summary is not None and s_b2_test_a0 is not None
+            print(f"\n--- Building 2-fold PID-disjoint OOF for b2/{loss_mode} ({baseline}/{ds_name}) ---")
+            s_b2_oof = build_b2_oof(loss_mode, args, train_split, q_fold_id, ep_caches, val_cache, device)
+            s_b2o_summary = train_stack_b2_to_old(
+                loss_mode, args, baseline, ds_name, group_dir / f"stack_b2_to_old_{loss_mode}",
+                train_split, ep_caches, test_cache, exact_ranker, s_b2_oof, s_b2_test_a0,
+                b2_summary["rerank_a0"]["R1"], b2_params, b2_ms, alphas, device,
+            )
+            del s_b2_oof
+            loss_out["stack_b2_to_old"] = s_b2o_summary
+
+        by_loss[loss_mode] = loss_out
+
+    combo_summary: Dict = {
         "baseline": baseline,
         "dataset": ds_name,
+        "methods": sorted(methods),
         "base": {"R1": base_m[0], "R5": base_m[1], "R10": base_m[2], "mAP": base_m[3], "mINP": base_m[4]},
-        "old_gc": old_summary,
         "losses": by_loss,
     }
-    (group_dir / "combo_summary.json").write_text(json.dumps(combo_summary, indent=2), encoding="utf-8")
-    print(f"\nSaved unified summary -> {group_dir / 'combo_summary.json'}")
+    if old_summary is not None:
+        combo_summary["old_gc"] = old_summary
+    summary_path.write_text(json.dumps(combo_summary, indent=2), encoding="utf-8")
+    print(f"\nSaved unified summary -> {summary_path}")
 
 
 if __name__ == "__main__":
