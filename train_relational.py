@@ -72,7 +72,7 @@ def rank_fast(
     for start in range(0, num_q, chunk_size):
         end = min(start + chunk_size, num_q)
         sim_c = similarity[start:end].to(device=sort_dev, non_blocking=True)
-        idx_c = torch.argsort(sim_c, dim=1, descending=True)
+        idx_c = torch.argsort(sim_c, dim=1, descending=True, stable=True)
         matches = g_pids_d[idx_c].eq(q_pids_d[start:end].unsqueeze(1))
 
         cmc_c = matches[:, :max_rank].cumsum(dim=1).clamp(max=1)
@@ -115,8 +115,8 @@ def compute_full_sim(
 
     gm_d = g_main.to(device=device, dtype=torch.float32)
     ga_d = g_aux.to(device=device, dtype=torch.float32) if has_aux else None
-    for start in range(0, num_q, 1024):
-        end = min(start + 1024, num_q)
+    for start in range(0, num_q, 256):
+        end = min(start + 256, num_q)
         s = q_main[start:end].to(device=device, dtype=torch.float32) @ gm_d.t()
         if has_aux and ga_d is not None and q_aux is not None:
             sa = q_aux[start:end].to(device=device, dtype=torch.float32) @ ga_d.t()

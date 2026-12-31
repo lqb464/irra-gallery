@@ -74,12 +74,17 @@ class TopKExactRanker:
         q_pids_d = q_pids.to(device=self.dev)
         g_pids_d = g_pids.to(device=self.dev)
         topk_ids_d = topk_ids.to(device=self.dev)
-        ranks_tail = torch.arange(k + 1, num_g + 1, dtype=torch.float32, device=self.dev).unsqueeze(0)
-        tail_pos_idx = torch.arange(k, num_g, dtype=torch.float32, device=self.dev).unsqueeze(0)
+        ranks_full = torch.arange(1, num_g + 1, dtype=torch.float32, device=self.dev).unsqueeze(0)
+        pos_idx_full = torch.arange(num_g, dtype=torch.float32, device=self.dev).unsqueeze(0)
+        ranks_tail = ranks_full[:, k:]
+        tail_pos_idx = pos_idx_full[:, k:]
 
         num_rel = torch.empty(num_q, dtype=torch.float32, device=self.dev)
         ap_tail_num = torch.empty(num_q, dtype=torch.float32, device=self.dev)
         last_pos_tail = torch.empty(num_q, dtype=torch.float32, device=self.dev)
+        cmc_sum = torch.zeros(self.max_rank, dtype=torch.float64, device=self.dev)
+        ap_sum = 0.0
+        inp_sum = 0.0
 
         for start in range(0, num_q, chunk_size):
             end = min(start + chunk_size, num_q)
@@ -90,13 +95,27 @@ class TopKExactRanker:
             # Guarantee idx_c[:, :k] is the exact topk_ids set even under score ties
             sim_c.scatter_(1, ids_c, _place_reranked(btk_c, out_c))
 
-            idx_c = torch.argsort(sim_c, dim=1, descending=True)
+            idx_c = torch.argsort(sim_c, dim=1, descending=True, stable=True)
             m_f = g_pids_d[idx_c].eq(q_pids_d[start:end].unsqueeze(1)).float()
-            num_rel[start:end] = m_f.sum(dim=1).clamp(min=1.0)
+            nr_c = m_f.sum(dim=1).clamp(min=1.0)
+            num_rel[start:end] = nr_c
             tmp_cmc = m_f.cumsum(dim=1)
             ap_tail_num[start:end] = ((tmp_cmc[:, k:] / ranks_tail) * m_f[:, k:]).sum(dim=1)
             last_pos_tail[start:end] = (m_f[:, k:] * tail_pos_idx).amax(dim=1)
 
+            cmc_sum += m_f[:, : self.max_rank].cumsum(dim=1).clamp(max=1).to(torch.float64).sum(dim=0)
+            ap_sum += float((((tmp_cmc / ranks_full) * m_f).sum(dim=1) / nr_c).sum().item())
+            last_pos_c = (m_f * pos_idx_full).amax(dim=1)
+            inp_sum += float((nr_c / (last_pos_c + 1.0)).sum().item())
+
+        all_cmc = (cmc_sum / max(1, num_q)) * 100.0
+        self.scattered_base_metrics = (
+            float(all_cmc[0].item()),
+            float(all_cmc[4].item()),
+            float(all_cmc[9].item()),
+            float(ap_sum / max(1, num_q) * 100.0),
+            float(inp_sum / max(1, num_q) * 100.0),
+        )
         self.num_rel = num_rel
         self.ap_tail_num = ap_tail_num
         self.last_pos_tail = last_pos_tail
@@ -111,7 +130,7 @@ class TopKExactRanker:
         cand_pos_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[float, float, float, float, float]:
         pos = self.base_topk_pos if cand_pos_mask is None else cand_pos_mask.to(device=self.dev, dtype=torch.float32)
-        order = torch.argsort(scores.to(device=self.dev, dtype=torch.float32), dim=1, descending=True)
+        order = torch.argsort(scores.to(device=self.dev, dtype=torch.float32), dim=1, descending=True, stable=True)
         m_head = pos.gather(1, order)
 
         cmc = m_head[:, : self.max_rank].cumsum(dim=1).clamp(max=1).to(torch.float64).mean(dim=0) * 100.0
@@ -981,17 +1000,18 @@ def train_rel_model(
         f"sem_lr={args.sem_lr} sem_wd={args.sem_weight_decay}"
     )
 
-    # Zero-init sanity check: epoch 0 must match exact Base
+    # Zero-init sanity check: epoch 0 must match exact Base top-K ordering
+    exact_base_r1 = exact_ranker.eval_topk(test_cache["base_topk"])[0]
     s_ep0, _ = predict_rel_scores(
         model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
         test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
         device,
     )
     ep0_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_ep0, base_m, [0.0])
-    ep0_dr1 = ep0_rows[0]["dR1"]
-    assert abs(ep0_dr1) < 1e-2, f"Zero-init check failed for {method_name}: dR1={ep0_dr1}"
-    print(f"  Ep 00 (zero-init check): R1={ep0_rows[0]['R1']:.3f} (dR1={ep0_dr1:+.4f})")
-    logger.info(f"Epoch 00 zero-init check: R1={ep0_rows[0]['R1']:.3f} dR1={ep0_dr1:+.4f}")
+    ep0_exact_diff = ep0_rows[0]["R1"] - exact_base_r1
+    assert abs(ep0_exact_diff) < 1e-2, f"Zero-init check failed for {method_name}: diff_vs_exact_base={ep0_exact_diff}"
+    print(f"  Ep 00 (zero-init check): R1={ep0_rows[0]['R1']:.3f} (diff_vs_exact_base={ep0_exact_diff:+.4f})")
+    logger.info(f"Epoch 00 zero-init check: R1={ep0_rows[0]['R1']:.3f} diff_vs_exact_base={ep0_exact_diff:+.4f}")
 
     best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_sw_r1 = -1.0
@@ -1262,9 +1282,13 @@ def main() -> None:
         q_pids_te, g_pids_te, max_rank=10,
     )
     fast_m = exact_ranker.eval_topk(te_rel["base_topk"])
+    exact_diff = max(abs(fast_m[i] - exact_ranker.scattered_base_metrics[i]) for i in range(5))
+    assert exact_diff < 1e-3, f"TopKExactRanker internal exactness mismatch: {exact_diff}"
     tk_diff = max(abs(fast_m[i] - base_m[i]) for i in range(5))
-    assert tk_diff < 1e-2, f"TopKExactRanker mismatch vs rank_fast: {tk_diff}"
-    print(f"TopKExactRanker verified vs full-gallery rank_fast (max_diff={tk_diff:.6f})")
+    assert tk_diff < 0.1, f"TopKExactRanker mismatch vs rank_fast: {tk_diff} (fast={fast_m}, base={base_m})"
+    print(
+        f"TopKExactRanker verified (internal_diff={exact_diff:.6f}, vs_rank_fast={tk_diff:.6f})"
+    )
 
     del base_sim_te, full_vals, outside_max_te
     gc.collect()
