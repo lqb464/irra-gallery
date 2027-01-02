@@ -1,0 +1,821 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2000 1260" width="2000" height="1260" font-family="'Noto Sans', 'DejaVu Sans', sans-serif">
+  <defs>
+    <!-- Arrowheads -->
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#334155"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arr-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#EA580C"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#059669"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0D9488"/>
+    </marker>
+
+    <!-- Stylized Pedestrian Icons -->
+    <g id="ped-red">
+      <rect x="0" y="0" width="38" height="72" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <circle cx="19" cy="14" r="6" fill="#FDBA74"/>
+      <path d="M11 22 C11 20 27 20 27 22 L29 41 L24 41 L24 30 L14 30 L14 41 L9 41 Z" fill="#EF4444"/>
+      <rect x="13" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+      <rect x="20" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+      <rect x="25" y="23" width="6" height="14" rx="2" fill="#FACC15"/>
+    </g>
+    <g id="ped-blue">
+      <rect x="0" y="0" width="38" height="72" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <circle cx="19" cy="14" r="6" fill="#FDBA74"/>
+      <path d="M11 22 C11 20 27 20 27 22 L29 41 L24 41 L24 30 L14 30 L14 41 L9 41 Z" fill="#3B82F6"/>
+      <rect x="13" y="40" width="5" height="24" rx="2" fill="#334155"/>
+      <rect x="20" y="40" width="5" height="24" rx="2" fill="#334155"/>
+    </g>
+    <g id="ped-amber">
+      <rect x="0" y="0" width="38" height="72" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <circle cx="19" cy="14" r="6" fill="#FDBA74"/>
+      <path d="M11 22 C11 20 27 20 27 22 L29 41 L24 41 L24 30 L14 30 L14 41 L9 41 Z" fill="#F97316"/>
+      <rect x="13" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+      <rect x="20" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+      <rect x="25" y="24" width="5" height="12" rx="2" fill="#EAB308"/>
+    </g>
+    <g id="ped-green">
+      <rect x="0" y="0" width="38" height="72" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <circle cx="19" cy="14" r="6" fill="#FDBA74"/>
+      <path d="M11 22 C11 20 27 20 27 22 L29 41 L24 41 L24 30 L14 30 L14 41 L9 41 Z" fill="#10B981"/>
+      <rect x="13" y="40" width="5" height="24" rx="2" fill="#334155"/>
+      <rect x="20" y="40" width="5" height="24" rx="2" fill="#334155"/>
+    </g>
+    <g id="ped-purple">
+      <rect x="0" y="0" width="38" height="72" rx="5" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <circle cx="19" cy="14" r="6" fill="#FDBA74"/>
+      <path d="M11 22 C11 20 27 20 27 22 L29 41 L24 41 L24 30 L14 30 L14 41 L9 41 Z" fill="#8B5CF6"/>
+      <rect x="13" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+      <rect x="20" y="40" width="5" height="24" rx="2" fill="#1E293B"/>
+    </g>
+
+    <!-- Snowflake & Flame Icons -->
+    <g id="icon-snow">
+      <circle cx="10" cy="10" r="10" fill="#E0F2FE" stroke="#0284C7" stroke-width="1.3"/>
+      <path d="M10 3.5 L10 16.5 M4.4 6.8 L15.6 13.2 M15.6 6.8 L4.4 13.2" stroke="#0284C7" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="10" cy="10" r="1.8" fill="#0284C7"/>
+    </g>
+    <g id="icon-flame">
+      <circle cx="10" cy="10" r="10" fill="#FFEDD5" stroke="#EA580C" stroke-width="1.3"/>
+      <path d="M10.4 3.5 C12.8 6.3 14.3 8.5 14.3 11.2 C14.3 13.8 12.4 15.8 10 15.8 C7.6 15.8 5.7 13.8 5.7 11.3 C5.7 9.4 6.8 7.8 8.2 6.8 C8.1 8.1 8.8 9.0 9.6 9.2 C9.2 7.2 9.7 5.1 10.4 3.5 Z" fill="#EA580C"/>
+    </g>
+
+    <!-- Segmented 6-cell horizontal vector bar templates -->
+    <g id="vec-blue">
+      <rect x="0" y="0" width="14" height="14" fill="#38BDF8" stroke="#0284C7" stroke-width="0.9"/>
+      <rect x="14" y="0" width="14" height="14" fill="#BAE6FD" stroke="#0284C7" stroke-width="0.9"/>
+      <rect x="28" y="0" width="14" height="14" fill="#0EA5E9" stroke="#0284C7" stroke-width="0.9"/>
+      <rect x="42" y="0" width="14" height="14" fill="#7DD3FC" stroke="#0284C7" stroke-width="0.9"/>
+      <rect x="56" y="0" width="14" height="14" fill="#0284C7" stroke="#0284C7" stroke-width="0.9"/>
+      <rect x="70" y="0" width="14" height="14" fill="#E0F2FE" stroke="#0284C7" stroke-width="0.9"/>
+    </g>
+    <g id="vec-teal">
+      <rect x="0" y="0" width="14" height="14" fill="#5EEAD4" stroke="#0D9488" stroke-width="0.9"/>
+      <rect x="14" y="0" width="14" height="14" fill="#14B8A6" stroke="#0D9488" stroke-width="0.9"/>
+      <rect x="28" y="0" width="14" height="14" fill="#CCFBF1" stroke="#0D9488" stroke-width="0.9"/>
+      <rect x="42" y="0" width="14" height="14" fill="#2DD4BF" stroke="#0D9488" stroke-width="0.9"/>
+      <rect x="56" y="0" width="14" height="14" fill="#0D9488" stroke="#0D9488" stroke-width="0.9"/>
+      <rect x="70" y="0" width="14" height="14" fill="#99F6E4" stroke="#0D9488" stroke-width="0.9"/>
+    </g>
+    <g id="vec-purple">
+      <rect x="0" y="0" width="14" height="14" fill="#C4B5FD" stroke="#7C3AED" stroke-width="0.9"/>
+      <rect x="14" y="0" width="14" height="14" fill="#8B5CF6" stroke="#7C3AED" stroke-width="0.9"/>
+      <rect x="28" y="0" width="14" height="14" fill="#EDE9FE" stroke="#7C3AED" stroke-width="0.9"/>
+      <rect x="42" y="0" width="14" height="14" fill="#A78BFA" stroke="#7C3AED" stroke-width="0.9"/>
+      <rect x="56" y="0" width="14" height="14" fill="#7C3AED" stroke="#7C3AED" stroke-width="0.9"/>
+      <rect x="70" y="0" width="14" height="14" fill="#DDD6FE" stroke="#7C3AED" stroke-width="0.9"/>
+    </g>
+    <g id="vec-amber">
+      <rect x="0" y="0" width="14" height="14" fill="#FCD34D" stroke="#D97706" stroke-width="0.9"/>
+      <rect x="14" y="0" width="14" height="14" fill="#F59E0B" stroke="#D97706" stroke-width="0.9"/>
+      <rect x="28" y="0" width="14" height="14" fill="#FEF3C7" stroke="#D97706" stroke-width="0.9"/>
+      <rect x="42" y="0" width="14" height="14" fill="#FBBF24" stroke="#D97706" stroke-width="0.9"/>
+      <rect x="56" y="0" width="14" height="14" fill="#D97706" stroke="#D97706" stroke-width="0.9"/>
+      <rect x="70" y="0" width="14" height="14" fill="#FDE68A" stroke="#D97706" stroke-width="0.9"/>
+    </g>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="2000" height="1260" fill="#FFFFFF"/>
+
+  <!-- ========================================================================= -->
+  <!-- PANEL (a): OVERALL ARCHITECTURE                                           -->
+  <!-- ========================================================================= -->
+  <rect x="20" y="18" width="1960" height="474" rx="14" fill="#FFFFFF" stroke="#D9776C" stroke-width="2.4"/>
+  <text x="42" y="50" font-size="21" font-weight="800" fill="#0F172A">(a) Overall Architecture: Frozen TBPS Backbone + HCR-Rerank (Hybrid Contextual-Relational Reranker)</text>
+
+  <!-- Legend top-right -->
+  <g transform="translate(1188, 28)">
+    <rect x="0" y="0" width="184" height="30" rx="15" fill="#F0F9FF" stroke="#7DD3FC" stroke-width="1.3"/>
+    <use href="#icon-snow" x="6" y="5"/>
+    <text x="32" y="20" font-size="13" font-weight="700" fill="#0369A1">Frozen Backbone</text>
+
+    <rect x="194" y="0" width="268" height="30" rx="15" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.3"/>
+    <use href="#icon-flame" x="200" y="5"/>
+    <text x="226" y="20" font-size="13" font-weight="700" fill="#C2410C">Trainable HCR-Rerank (2.97M)</text>
+
+    <rect x="472" y="0" width="136" height="30" rx="15" fill="#FEF3C7" stroke="#FCD34D" stroke-width="1.3"/>
+    <circle cx="485" cy="15" r="3.5" fill="#D97706"/>
+    <text x="496" y="20" font-size="13" font-weight="700" fill="#B45309">Train-only</text>
+
+    <rect x="618" y="0" width="154" height="30" rx="15" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.3"/>
+    <circle cx="631" cy="15" r="3.5" fill="#059669"/>
+    <text x="642" y="20" font-size="13" font-weight="700" fill="#047857">Inference-only</text>
+  </g>
+
+  <!-- Upper-Left Shaded Region: Cached Gallery & Inductive Priors -->
+  <rect x="38" y="74" width="872" height="172" rx="12" fill="#EBF6FD" stroke="#BAE6FD" stroke-width="1.5"/>
+  <text x="54" y="98" font-size="13.5" font-weight="700" fill="#0369A1">Cached embeddings + Inductive Priors (train query bank for QB-Norm; zero test leakage)</text>
+
+  <!-- Gallery Silhouettes -->
+  <g transform="translate(52, 114)">
+    <use href="#ped-green" x="0" y="0"/>
+    <use href="#ped-red" x="44" y="0"/>
+    <use href="#ped-blue" x="88" y="0"/>
+    <use href="#ped-amber" x="132" y="0"/>
+    <use href="#ped-purple" x="176" y="0"/>
+  </g>
+  <text x="159" y="216" text-anchor="middle" font-size="14" font-weight="700" fill="#0F172A">Gallery G (<tspan font-style="italic">N</tspan><tspan baseline-shift="sub" font-size="9.5">g</tspan> images)</text>
+
+  <line x1="272" y1="150" x2="316" y2="150" stroke="#334155" stroke-width="2.2" marker-end="url(#arr-slate)"/>
+
+  <!-- Frozen Image Encoder Trapezoid -->
+  <polygon points="322,108 492,124 492,180 322,196" fill="#BAE6FD" stroke="#0284C7" stroke-width="2"/>
+  <text x="398" y="146" text-anchor="middle" font-size="14.5" font-weight="800" fill="#0C4A6E">Frozen Image</text>
+  <text x="398" y="166" text-anchor="middle" font-size="14" font-weight="800" fill="#0C4A6E">Enc (Main+Aux)</text>
+  <text x="407" y="216" text-anchor="middle" font-size="11.5" font-weight="600" fill="#475569">Global CLS + Optional Aux</text>
+  <use href="#icon-snow" x="462" y="132"/>
+
+  <line x1="496" y1="152" x2="532" y2="152" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Dual Embeddings -->
+  <text x="580" y="114" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">Image Features</text>
+  <use href="#vec-blue" x="538" y="124"/>
+  <use href="#vec-teal" x="538" y="144"/>
+  <use href="#vec-blue" x="538" y="164"/>
+  <text x="580" y="196" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">{<tspan font-style="italic">v</tspan><tspan baseline-shift="sub" font-size="8.5">j</tspan><tspan baseline-shift="super" font-size="8.5">main</tspan>, <tspan font-style="italic">v</tspan><tspan baseline-shift="sub" font-size="8.5">j</tspan><tspan baseline-shift="super" font-size="8.5">aux</tspan>} · 512d</text>
+
+  <line x1="628" y1="152" x2="660" y2="152" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Initial Matching & Inductive Priors -->
+  <rect x="666" y="109" width="228" height="86" rx="10" fill="#FFFFFF" stroke="#0284C7" stroke-width="2"/>
+  <text x="780" y="133" text-anchor="middle" font-size="13.5" font-weight="800" fill="#0F172A">Matching &amp; Priors</text>
+  <text x="780" y="156" text-anchor="middle" font-size="12" font-weight="700" fill="#0369A1"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">base</tspan> = (1−<tspan font-style="italic">w</tspan>)·<tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">main</tspan> + <tspan font-style="italic">w</tspan>·<tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">aux</tspan></text>
+  <text x="780" y="179" text-anchor="middle" font-size="11.2" font-weight="700" fill="#0D9488">QB-Norm (<tspan font-style="italic">M</tspan>=50) · k-Recip (<tspan font-style="italic">k</tspan>₁=20)</text>
+
+  <!-- Arrow Matching -> Top-K -->
+  <line x1="894" y1="152" x2="930" y2="152" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Top-K Candidates Box -->
+  <rect x="936" y="82" width="228" height="156" rx="12" fill="#F8FAFC" stroke="#64748B" stroke-width="1.8"/>
+  <text x="1050" y="106" text-anchor="middle" font-size="14.5" font-weight="800" fill="#0F172A">Top-<tspan font-style="italic">K</tspan> Candidates (<tspan font-style="italic">K</tspan>=10)</text>
+  <g transform="translate(952, 118)">
+    <use href="#ped-amber" x="0" y="0" transform="scale(0.84)"/>
+    <text x="16" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">#1</text>
+    <use href="#ped-blue" x="45" y="0" transform="scale(0.84)"/>
+    <text x="54" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">#2</text>
+    <use href="#ped-red" x="90" y="0" transform="scale(0.84)"/>
+    <text x="94" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#15803D">#3 ✓</text>
+    <text x="136" y="36" text-anchor="middle" font-size="16" font-weight="800" fill="#64748B">···</text>
+    <use href="#ped-purple" x="180" y="0" transform="scale(0.84)"/>
+    <text x="172" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">#<tspan font-style="italic">K</tspan></text>
+  </g>
+  <text x="1050" y="222" text-anchor="middle" font-size="11.2" font-weight="700" fill="#475569">sorted {<tspan font-style="italic">v</tspan>₁..<tspan font-style="italic">v</tspan><tspan baseline-shift="sub" font-size="8.5">K</tspan>} · 12d/4d · <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">K+1</tspan></text>
+
+  <!-- Lower-Left Track: Text Query -> Frozen Text Encoder -> Query q -->
+  <rect x="44" y="294" width="228" height="92" rx="10" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.6"/>
+  <text x="158" y="318" text-anchor="middle" font-size="14" font-weight="800" fill="#0F172A">Text Query <tspan font-style="italic">c</tspan><tspan baseline-shift="sub" font-size="9.5">q</tspan></text>
+  <text x="158" y="341" text-anchor="middle" font-size="12" font-style="italic" fill="#334155">“A man in a red shirt,</text>
+  <text x="158" y="360" text-anchor="middle" font-size="12" font-style="italic" fill="#334155">black pants, yellow backpack.”</text>
+
+  <line x1="272" y1="340" x2="316" y2="340" stroke="#334155" stroke-width="2.2" marker-end="url(#arr-slate)"/>
+
+  <!-- Frozen Text Encoder Trapezoid -->
+  <polygon points="322,296 492,312 492,368 322,384" fill="#BAE6FD" stroke="#0284C7" stroke-width="2"/>
+  <text x="398" y="334" text-anchor="middle" font-size="14.5" font-weight="800" fill="#0C4A6E">Frozen Text</text>
+  <text x="398" y="354" text-anchor="middle" font-size="14" font-weight="800" fill="#0C4A6E">Enc (Main+Aux)</text>
+  <text x="407" y="405" text-anchor="middle" font-size="11.5" font-weight="600" fill="#475569">Global EOS + Optional Aux</text>
+  <use href="#icon-snow" x="462" y="320"/>
+
+  <line x1="496" y1="340" x2="532" y2="340" stroke="#0284C7" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Query Embedding q -->
+  <text x="580" y="312" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0F172A">Query <tspan font-style="italic">q</tspan></text>
+  <use href="#vec-blue" x="538" y="322"/>
+  <use href="#vec-teal" x="538" y="341"/>
+  <text x="580" y="374" text-anchor="middle" font-size="11" font-weight="600" fill="#475569"><tspan font-style="italic">q</tspan><tspan baseline-shift="sub" font-size="8.5">main</tspan>, <tspan font-style="italic">q</tspan><tspan baseline-shift="sub" font-size="8.5">aux</tspan> · 512d</text>
+
+  <!-- q -> Matching & Priors -->
+  <polyline points="580,294 580,264 780,264 780,201" fill="none" stroke="#0284C7" stroke-width="2" marker-end="url(#arr-blue)"/>
+
+  <!-- q_main routing to BOTH CST (upper) and EBGR (lower) -->
+  <line x1="628" y1="331" x2="1192" y2="331" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+  <text x="860" y="321" text-anchor="middle" font-size="12" font-weight="700" fill="#1E40AF"><tspan font-style="italic">q</tspan><tspan baseline-shift="sub" font-size="8.5">main</tspan> + <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">main</tspan> (512d)</text>
+  <!-- Branch up from q_main bus to CST -->
+  <polyline points="990,331 990,260 1180,260 1180,154 1192,154" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+  <text x="1086" y="254" text-anchor="middle" font-size="11" font-weight="700" fill="#5B21B6"><tspan font-style="italic">q</tspan><tspan baseline-shift="sub" font-size="8">main</tspan></text>
+
+  <!-- Top-K routing to CST (horizontal) & EBGR (down-elbow) -->
+  <line x1="1164" y1="126" x2="1192" y2="126" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+  <polyline points="1140,238 1140,302 1192,302" fill="none" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arr-blue)"/>
+
+  <!-- Base score bypass across top to Tri-Score Fusion -->
+  <polyline points="1050,82 1050,70 1641,70 1641,88" fill="none" stroke="#0284C7" stroke-width="2" marker-end="url(#arr-blue)"/>
+  <rect x="1264" y="61" width="164" height="19" rx="5" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1"/>
+  <text x="1346" y="74" text-anchor="middle" font-size="11" font-weight="700" fill="#0369A1"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">base</tspan>, <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">K+1</tspan> (backbone)</text>
+
+  <!-- ========================================================================= -->
+  <!-- DUAL-STREAM CORE: HCR-Rerank (CST + EBGR)                                 -->
+  <!-- ========================================================================= -->
+  <!-- Dashed enclosing label for HCR-Rerank -->
+  <rect x="1198" y="88" width="286" height="304" rx="14" fill="none" stroke="#94A3B8" stroke-width="1.6" stroke-dasharray="6,4"/>
+  <text x="1341" y="246" text-anchor="middle" font-size="12" font-weight="800" fill="#334155">HCR-Rerank (2.97M total)</text>
+  <text x="1341" y="261" text-anchor="middle" font-size="10.5" font-weight="600" fill="#64748B">Dual-Stream Parallel Fusion</text>
+
+  <!-- Stream 1: CST (Upper) -->
+  <rect x="1206" y="96" width="270" height="122" rx="11" fill="#F3E8FF" stroke="#7C3AED" stroke-width="2.4"/>
+  <use href="#icon-flame" x="1448" y="103"/>
+  <text x="1332" y="124" text-anchor="middle" font-size="14" font-weight="800" fill="#4C1D95">Contextual Set</text>
+  <text x="1332" y="142" text-anchor="middle" font-size="14" font-weight="800" fill="#4C1D95">Transformer (CST)</text>
+  <text x="1341" y="164" text-anchor="middle" font-size="11.2" font-weight="600" fill="#5B21B6">Type+Rank · 1L Pre-LN TX (512d)</text>
+  <text x="1341" y="182" text-anchor="middle" font-size="11.2" font-weight="700" fill="#6D28D9">out_proj (init I) → <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">ctx</tspan> = <tspan font-style="italic">q</tspan>'·<tspan font-style="italic">v</tspan>'<tspan baseline-shift="sub" font-size="8.5">i</tspan></text>
+  <text x="1341" y="202" text-anchor="middle" font-size="11" font-weight="800" fill="#7C3AED">2.37M params · Panel (b)</text>
+
+  <!-- Stream 2: EBGR (Lower) -->
+  <rect x="1206" y="274" width="270" height="110" rx="11" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.4"/>
+  <use href="#icon-flame" x="1448" y="281"/>
+  <text x="1332" y="302" text-anchor="middle" font-size="13.5" font-weight="800" fill="#1E3A8A">Edge-Biased Graph</text>
+  <text x="1332" y="320" text-anchor="middle" font-size="13.5" font-weight="800" fill="#1E3A8A">Reranker (EBGR)</text>
+  <text x="1341" y="341" text-anchor="middle" font-size="11" font-weight="600" fill="#1E40AF">14d Node + 4d Edge · 2L TX (64d)</text>
+  <text x="1341" y="359" text-anchor="middle" font-size="11" font-weight="700" fill="#047857">Zero-init → <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">rel</tspan> = <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">base</tspan> + 0.5·tanh(δ)</text>
+  <text x="1341" y="376" text-anchor="middle" font-size="11" font-weight="800" fill="#2563EB">0.59M params · Panel (c)</text>
+
+  <!-- Output arrows to Inference Fusion (top) & Training Losses (bottom) -->
+  <!-- CST s_ctx -> Fusion -->
+  <line x1="1476" y1="142" x2="1528" y2="142" stroke="#7C3AED" stroke-width="2.3" marker-end="url(#arr-purple)"/>
+  <text x="1503" y="133" text-anchor="middle" font-size="11.5" font-weight="800" fill="#5B21B6"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">ctx</tspan></text>
+
+  <!-- EBGR s_rel -> Fusion -->
+  <polyline points="1476,304 1502,304 1502,184 1528,184" fill="none" stroke="#059669" stroke-width="2.3" marker-end="url(#arr-emerald)"/>
+  <text x="1518" y="218" text-anchor="middle" font-size="11.5" font-weight="800" fill="#047857"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">rel</tspan></text>
+
+  <!-- CST s_ctx -> Training (dashed orange) -->
+  <polyline points="1476,174 1492,174 1492,312 1528,312" fill="none" stroke="#EA580C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-orange)"/>
+  <!-- EBGR s_rel -> Training (dashed orange) -->
+  <line x1="1476" y1="348" x2="1528" y2="348" stroke="#EA580C" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#arr-orange)"/>
+
+  <!-- Inference Tri-Score Fusion & Shift Box -->
+  <rect x="1534" y="94" width="212" height="124" rx="11" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+  <text x="1640" y="120" text-anchor="middle" font-size="13.8" font-weight="800" fill="#065F46">Tri-Score Fusion &amp; Shift</text>
+  <text x="1640" y="144" text-anchor="middle" font-size="11.5" font-weight="700" fill="#047857"><tspan font-style="italic">w</tspan><tspan baseline-shift="sub" font-size="8">base</tspan><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">base</tspan>+<tspan font-style="italic">w</tspan><tspan baseline-shift="sub" font-size="8">ctx</tspan><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">ctx</tspan>+<tspan font-style="italic">w</tspan><tspan baseline-shift="sub" font-size="8">rel</tspan><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">rel</tspan></text>
+  <text x="1640" y="167" text-anchor="middle" font-size="11.5" font-weight="600" fill="#065F46">+ Top-<tspan font-style="italic">K</tspan> boundary shift</text>
+  <text x="1640" y="186" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">(shifted ≥ <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">K+1</tspan> + 1e-4)</text>
+  <text x="1640" y="206" text-anchor="middle" font-size="11" font-weight="700" fill="#065F46">Dropouts: OFF</text>
+
+  <line x1="1746" y1="156" x2="1774" y2="156" stroke="#059669" stroke-width="2.4" marker-end="url(#arr-emerald)"/>
+
+  <!-- Re-ranked Top-K Output -->
+  <rect x="1780" y="88" width="182" height="136" rx="11" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+  <text x="1871" y="112" text-anchor="middle" font-size="13.5" font-weight="800" fill="#065F46">Re-ranked Top-<tspan font-style="italic">K</tspan></text>
+  <g transform="translate(1794, 124)">
+    <use href="#ped-red" x="0" y="0" transform="scale(0.84)"/>
+    <text x="16" y="73" text-anchor="middle" font-size="11" font-weight="800" fill="#059669">#1 ✓</text>
+    <use href="#ped-amber" x="50" y="0" transform="scale(0.84)"/>
+    <text x="58" y="73" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">#2</text>
+    <use href="#ped-blue" x="100" y="0" transform="scale(0.84)"/>
+    <text x="100" y="73" text-anchor="middle" font-size="11" font-weight="700" fill="#334155">#3</text>
+    <text x="142" y="36" text-anchor="middle" font-size="15" font-weight="800" fill="#64748B">···</text>
+  </g>
+  <text x="1871" y="213" text-anchor="middle" font-size="11.5" font-weight="700" fill="#047857">Final Ranked Gallery</text>
+
+  <!-- Decoupled Training Objectives Box -->
+  <rect x="1534" y="274" width="428" height="110" rx="11" fill="#FFF7ED" stroke="#EA580C" stroke-width="2"/>
+  <text x="1748" y="298" text-anchor="middle" font-size="14.5" font-weight="800" fill="#9A3412">Decoupled Listwise Objectives (Panel d)</text>
+  <text x="1748" y="322" text-anchor="middle" font-size="11.8" font-weight="700" fill="#5B21B6">CST:  L<tspan baseline-shift="sub" font-size="8.5">CE</tspan>(<tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">ctx</tspan>/τ) · AdamW (lr=2e-4, wd=1e-3)</text>
+  <text x="1748" y="344" text-anchor="middle" font-size="11.8" font-weight="700" fill="#1E40AF">EBGR: 0.5·L<tspan baseline-shift="sub" font-size="8.5">CE</tspan> + 0.5·L<tspan baseline-shift="sub" font-size="8.5">MIL</tspan> + λ‖Δ<tspan font-style="italic">s</tspan>‖² · 2-LR (1e-3 / 4e-5)</text>
+  <text x="1748" y="367" text-anchor="middle" font-size="11.2" font-weight="600" fill="#9A3412">Active queries (1 ≤ #pos &lt; <tspan font-style="italic">K</tspan>) · Multi-View <tspan font-style="italic">M</tspan>=5 · τ=0.07 · LS=0.05</text>
+
+  <!-- Gradient feedback loop ONLY to HCR-Rerank -->
+  <polyline points="1748,384 1748,442 1341,442 1341,398" fill="none" stroke="#EA580C" stroke-width="2.4" stroke-dasharray="7,4" marker-end="url(#arr-orange)"/>
+  <rect x="1398" y="427" width="320" height="28" rx="8" fill="#FFF7ED" stroke="#FDBA74" stroke-width="1.4"/>
+  <text x="1558" y="446" text-anchor="middle" font-size="12.5" font-weight="800" fill="#C2410C">∇ Gradient updates ONLY CST &amp; EBGR</text>
+
+  <!-- Red X showing NO gradient to Frozen Backbone -->
+  <line x1="1200" y1="442" x2="460" y2="442" stroke="#CBD5E1" stroke-width="1.8" stroke-dasharray="4,4"/>
+  <circle cx="716" cy="442" r="12" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.8"/>
+  <path d="M711 437 L721 447 M721 437 L711 447" stroke="#DC2626" stroke-width="2.2" stroke-linecap="round"/>
+  <text x="736" y="447" font-size="12" font-weight="700" fill="#B91C1C">No gradient to Frozen Encoders</text>
+  <text x="44" y="476" font-size="11.5" font-weight="600" fill="#64748B">*Plug-and-play post-retrieval reranker: compatible with single-branch (IRRA, CLIP, DM-Adapter) and dual-branch (RDE, ITSELF) frozen TBPS backbones.</text>
+
+
+  <!-- ========================================================================= -->
+  <!-- PANEL (b): STREAM 1 — CONTEXTUAL SET TRANSFORMER (CST · 2.37M)            -->
+  <!-- ========================================================================= -->
+  <rect x="20" y="514" width="635" height="726" rx="14" fill="#FFFFFF" stroke="#3B82F6" stroke-width="2.4"/>
+  <text x="40" y="546" font-size="19.5" font-weight="800" fill="#1E3A8A">(b) Stream 1: Contextual Set Transformer (CST · 2.37M)</text>
+
+  <!-- Section 1: Token Construction -->
+  <rect x="38" y="564" width="599" height="214" rx="11" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.8"/>
+  <text x="54" y="588" font-size="13.5" font-weight="800" fill="#0C4A6E">1. Input Token Sequence Construction  [1+<tspan font-style="italic">K</tspan>, 512]</text>
+
+  <!-- Box 1: Normed Tokens -->
+  <rect x="52" y="600" width="144" height="114" rx="9" fill="#FFFFFF" stroke="#0284C7" stroke-width="1.5"/>
+  <text x="124" y="619" text-anchor="middle" font-size="11.5" font-weight="800" fill="#0369A1">L2-Normed</text>
+  <text x="124" y="633" text-anchor="middle" font-size="10.2" font-weight="600" fill="#475569">[<tspan font-style="italic">q̂</tspan>, <tspan font-style="italic">v̂</tspan>₁..<tspan font-style="italic">v̂</tspan><tspan baseline-shift="sub" font-size="7.5">K</tspan>]</text>
+  <use href="#vec-blue" x="82" y="642"/>
+  <use href="#vec-teal" x="82" y="661"/>
+  <text x="124" y="688" text-anchor="middle" font-size="11" font-weight="800" fill="#64748B">⋮</text>
+  <use href="#vec-teal" x="82" y="694"/>
+
+  <circle cx="212" cy="657" r="11" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <path d="M207 657 L217 657 M212 652 L212 662" stroke="#1D4ED8" stroke-width="2"/>
+
+  <!-- Box 2: Type Embed -->
+  <rect x="228" y="600" width="150" height="114" rx="9" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+  <text x="303" y="619" text-anchor="middle" font-size="11.5" font-weight="800" fill="#92400E">Type Embed</text>
+  <text x="303" y="633" text-anchor="middle" font-size="10.2" font-weight="600" fill="#78350F">Emb(2, 512)</text>
+  <text x="238" y="654" font-size="10" font-weight="700" fill="#B45309">0(T)</text>
+  <use href="#vec-amber" x="268" y="642"/>
+  <text x="238" y="673" font-size="10" font-weight="700" fill="#6D28D9">1(I)</text>
+  <use href="#vec-purple" x="268" y="661"/>
+  <text x="310" y="688" text-anchor="middle" font-size="11" font-weight="800" fill="#64748B">⋮</text>
+  <text x="238" y="706" font-size="10" font-weight="700" fill="#6D28D9">1(I)</text>
+  <use href="#vec-purple" x="268" y="694"/>
+
+  <circle cx="394" cy="657" r="11" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+  <path d="M389 657 L399 657 M394 652 L394 662" stroke="#1D4ED8" stroke-width="2"/>
+
+  <!-- Box 3: Rank Embed -->
+  <rect x="410" y="600" width="214" height="114" rx="9" fill="#FAF5FF" stroke="#7C3AED" stroke-width="1.5"/>
+  <text x="517" y="619" text-anchor="middle" font-size="11.5" font-weight="800" fill="#5B21B6">Rank Embed + Drop</text>
+  <text x="517" y="633" text-anchor="middle" font-size="10.2" font-weight="600" fill="#6D28D9">Emb(1+<tspan font-style="italic">K</tspan>, 512) · Whole-seq p=0.5</text>
+  <text x="434" y="654" font-size="10" font-weight="700" fill="#334155">r=0</text>
+  <use href="#vec-amber" x="466" y="642"/>
+  <text x="434" y="673" font-size="10" font-weight="700" fill="#334155">r=1</text>
+  <use href="#vec-blue" x="466" y="661"/>
+  <text x="508" y="688" text-anchor="middle" font-size="11" font-weight="800" fill="#64748B">⋮</text>
+  <text x="434" y="706" font-size="10" font-weight="700" fill="#334155">r=<tspan font-style="italic">K</tspan></text>
+  <use href="#vec-purple" x="466" y="694"/>
+
+  <!-- Bottom strip inside Section 1: LayerNorm + Drop -> X_cst -->
+  <rect x="52" y="726" width="166" height="40" rx="8" fill="#FFFFFF" stroke="#475569" stroke-width="1.5"/>
+  <text x="135" y="751" text-anchor="middle" font-size="12" font-weight="800" fill="#0F172A">LayerNorm(512)</text>
+  <line x1="218" y1="746" x2="246" y2="746" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="252" y="726" width="150" height="40" rx="8" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5" stroke-dasharray="4,3"/>
+  <text x="327" y="751" text-anchor="middle" font-size="12" font-weight="800" fill="#C2410C">Dropout (0.3)</text>
+  <line x1="402" y1="746" x2="430" y2="746" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="436" y="726" width="188" height="40" rx="8" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+  <text x="530" y="751" text-anchor="middle" font-size="12.5" font-weight="800" fill="#1E3A8A">X<tspan baseline-shift="sub" font-size="8.5">cst</tspan> ∈ ℝ<tspan baseline-shift="super" font-size="9">(1+K)×512</tspan></text>
+
+  <!-- Arrow Section 1 -> Section 2 -->
+  <line x1="530" y1="766" x2="530" y2="790" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+
+  <!-- Section 2: 1-Layer Pre-LN Transformer Encoder -->
+  <rect x="38" y="796" width="599" height="248" rx="12" fill="#FAF5FF" stroke="#7C3AED" stroke-width="2" stroke-dasharray="8,4"/>
+  <use href="#icon-flame" x="606" y="806"/>
+  <text x="54" y="822" font-size="13.5" font-weight="800" fill="#4C1D95">2. Pre-LN Transformer Encoder × 1 Layer (2.10M params)</text>
+
+  <!-- MHSA Sub-block -->
+  <path d="M 56 882 L 56 842 Q 56 835 64 835 L 430 835 Q 438 835 438 842 L 438 860" fill="none" stroke="#6D28D9" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <text x="247" y="849" text-anchor="middle" font-size="10.5" font-weight="700" fill="#6D28D9">residual skip</text>
+
+  <rect x="64" y="860" width="46" height="44" rx="7" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="87" y="887" text-anchor="middle" font-size="12" font-weight="800" fill="#0F172A">LN</text>
+  <line x1="110" y1="882" x2="128" y2="882" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="134" y="856" width="176" height="52" rx="8" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="222" y="878" text-anchor="middle" font-size="12.5" font-weight="800" fill="#4C1D95">MHSA (8 heads × 64d)</text>
+  <text x="222" y="896" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5B21B6">Full q↔v &amp; v↔v Context</text>
+  <line x1="310" y1="882" x2="328" y2="882" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="334" y="860" width="76" height="44" rx="7" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <text x="372" y="880" text-anchor="middle" font-size="10.5" font-weight="800" fill="#C2410C">Drop</text>
+  <text x="372" y="894" text-anchor="middle" font-size="10" font-weight="700" fill="#7C2D12">0.3</text>
+  <line x1="410" y1="882" x2="424" y2="882" stroke="#334155" stroke-width="1.8"/>
+  <circle cx="438" cy="882" r="12" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <path d="M432 882 L444 882 M438 876 L438 888" stroke="#6D28D9" stroke-width="2"/>
+
+  <!-- Global Self-Attention Heatmap -->
+  <g transform="translate(476, 838)">
+    <rect x="0" y="0" width="146" height="114" rx="9" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="73" y="17" text-anchor="middle" font-size="10.5" font-weight="800" fill="#4C1D95">Set Self-Attn (1+<tspan font-style="italic">K</tspan>)²</text>
+    <g transform="translate(33, 25)">
+      <rect x="0" y="0" width="16" height="14" fill="#F59E0B" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="0" width="16" height="14" fill="#7C3AED" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="0" width="16" height="14" fill="#A78BFA" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="0" width="16" height="14" fill="#8B5CF6" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="0" width="16" height="14" fill="#DDD6FE" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="14" width="16" height="14" fill="#7C3AED" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="14" width="16" height="14" fill="#38BDF8" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="14" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="14" width="16" height="14" fill="#BAE6FD" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="14" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="28" width="16" height="14" fill="#8B5CF6" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="28" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="28" width="16" height="14" fill="#38BDF8" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="28" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="28" width="16" height="14" fill="#BAE6FD" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="42" width="16" height="14" fill="#A78BFA" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="42" width="16" height="14" fill="#BAE6FD" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="42" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="42" width="16" height="14" fill="#38BDF8" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="42" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="56" width="16" height="14" fill="#DDD6FE" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="56" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="56" width="16" height="14" fill="#BAE6FD" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="56" width="16" height="14" fill="#7DD3FC" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="56" width="16" height="14" fill="#38BDF8" stroke="#FFF" stroke-width="0.8"/>
+    </g>
+    <text x="73" y="106" text-anchor="middle" font-size="10" font-weight="700" fill="#5B21B6">Contextual q → q'</text>
+  </g>
+
+  <!-- Snake arrow -> FFN -->
+  <polyline points="438,894 438,934 56,934 56,990 60,990" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <path d="M 56 990 L 56 950 Q 56 943 64 943 L 430 943 Q 438 943 438 950 L 438 968" fill="none" stroke="#6D28D9" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <text x="247" y="957" text-anchor="middle" font-size="10.5" font-weight="700" fill="#6D28D9">residual skip</text>
+
+  <!-- FFN Sub-block -->
+  <rect x="64" y="968" width="46" height="44" rx="7" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="87" y="995" text-anchor="middle" font-size="12" font-weight="800" fill="#0F172A">LN</text>
+  <line x1="110" y1="990" x2="128" y2="990" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="134" y="964" width="176" height="52" rx="8" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="222" y="986" text-anchor="middle" font-size="12.5" font-weight="800" fill="#4C1D95">FFN (GELU)</text>
+  <text x="222" y="1004" text-anchor="middle" font-size="11" font-weight="600" fill="#5B21B6">512 → 1024 → 512</text>
+  <line x1="310" y1="990" x2="328" y2="990" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="334" y="968" width="76" height="44" rx="7" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <text x="372" y="988" text-anchor="middle" font-size="10.5" font-weight="800" fill="#C2410C">Drop</text>
+  <text x="372" y="1002" text-anchor="middle" font-size="10" font-weight="700" fill="#7C2D12">0.3</text>
+  <line x1="410" y1="990" x2="424" y2="990" stroke="#334155" stroke-width="1.8"/>
+  <circle cx="438" cy="990" r="12" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <path d="M432 990 L444 990 M438 984 L438 996" stroke="#6D28D9" stroke-width="2"/>
+  <line x1="450" y1="990" x2="478" y2="990" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="484" y="968" width="134" height="44" rx="8" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="551" y="988" text-anchor="middle" font-size="12" font-weight="800" fill="#4C1D95">Final LN</text>
+  <text x="551" y="1004" text-anchor="middle" font-size="10" font-weight="600" fill="#64748B">LayerNorm(512)</text>
+
+  <!-- Down arrow Section 2 -> Section 3 -->
+  <line x1="551" y1="1012" x2="551" y2="1054" stroke="#7C3AED" stroke-width="2"/>
+  <polyline points="551,1054 116,1054 116,1072" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+
+  <!-- Section 3: Projection & Contextual Cosine Scoring -->
+  <rect x="38" y="1078" width="156" height="140" rx="10" fill="#F8FAFC" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="116" y="1099" text-anchor="middle" font-size="12.5" font-weight="800" fill="#4C1D95">3. Split Tokens H</text>
+  <text x="50" y="1124" font-size="11" font-weight="700" fill="#0369A1">H₀</text>
+  <use href="#vec-blue" x="78" y="1112"/>
+  <line x1="50" y1="1136" x2="178" y2="1136" stroke="#CBD5E1" stroke-width="1.3" stroke-dasharray="4,3"/>
+  <text x="50" y="1158" font-size="11" font-weight="700" fill="#6D28D9">H₁</text>
+  <use href="#vec-purple" x="78" y="1146"/>
+  <text x="120" y="1178" text-anchor="middle" font-size="11" font-weight="800" fill="#64748B">⋮</text>
+  <text x="48" y="1198" font-size="11" font-weight="700" fill="#6D28D9">H<tspan baseline-shift="sub" font-size="8">K</tspan></text>
+  <use href="#vec-purple" x="78" y="1186"/>
+
+  <line x1="194" y1="1148" x2="220" y2="1148" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+
+  <rect x="226" y="1098" width="150" height="100" rx="10" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1.8"/>
+  <use href="#icon-flame" x="348" y="1105"/>
+  <text x="296" y="1130" text-anchor="middle" font-size="13.5" font-weight="800" fill="#4C1D95">out_proj</text>
+  <text x="301" y="1150" text-anchor="middle" font-size="11.5" font-weight="600" fill="#5B21B6">Linear(512→512)</text>
+  <text x="301" y="1168" text-anchor="middle" font-size="11" font-weight="700" fill="#6D28D9">init I · 0.26M</text>
+  <text x="301" y="1186" text-anchor="middle" font-size="11" font-weight="800" fill="#0F172A">→ L2-Norm</text>
+
+  <line x1="376" y1="1148" x2="402" y2="1148" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arr-purple)"/>
+
+  <!-- Score bars s_ctx -->
+  <rect x="408" y="1078" width="229" height="140" rx="10" fill="#FAF5FF" stroke="#7C3AED" stroke-width="1.8"/>
+  <text x="522" y="1100" text-anchor="middle" font-size="13" font-weight="800" fill="#4C1D95">Scores <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="9">ctx</tspan> = <tspan font-style="italic">q</tspan>'·<tspan font-style="italic">v</tspan>'<tspan baseline-shift="sub" font-size="9">i</tspan></text>
+  <g transform="translate(426, 1114)">
+    <text x="0" y="11" font-size="10.5" font-weight="700" fill="#334155">#1</text>
+    <rect x="26" y="1" width="110" height="11" rx="3" fill="#A78BFA"/>
+    <text x="0" y="32" font-size="10.5" font-weight="700" fill="#334155">#2</text>
+    <rect x="26" y="22" width="88" height="11" rx="3" fill="#C4B5FD"/>
+    <text x="0" y="53" font-size="10.5" font-weight="800" fill="#059669">#3✓</text>
+    <rect x="28" y="43" width="160" height="11" rx="3" fill="#10B981"/>
+    <text x="0" y="74" font-size="10.5" font-weight="700" fill="#334155">#4</text>
+    <rect x="26" y="64" width="66" height="11" rx="3" fill="#DDD6FE"/>
+    <text x="0" y="95" font-size="10.5" font-weight="700" fill="#334155">#<tspan font-style="italic">K</tspan></text>
+    <rect x="26" y="85" width="42" height="11" rx="3" fill="#DDD6FE"/>
+  </g>
+
+
+  <!-- ========================================================================= -->
+  <!-- PANEL (c): STREAM 2 — EDGE-BIASED GRAPH RERANKER (EBGR · 0.59M)           -->
+  <!-- ========================================================================= -->
+  <rect x="677" y="514" width="646" height="726" rx="14" fill="#FFFFFF" stroke="#8B5CF6" stroke-width="2.4"/>
+  <text x="697" y="546" font-size="19.5" font-weight="800" fill="#4C1D95">(c) Stream 2: Edge-Biased Graph Reranker (EBGR · 0.59M)</text>
+
+  <!-- Section 1: 3-Part Feature Construction -->
+  <!-- Card 1: 12d Domain-Invariant Node Features -->
+  <rect x="697" y="564" width="206" height="186" rx="10" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.6"/>
+  <text x="800" y="586" text-anchor="middle" font-size="12" font-weight="800" fill="#0C4A6E">1a. Node Feats (12d)</text>
+  <text x="710" y="608" font-size="10.5" font-weight="700" fill="#0369A1">Score &amp; Branch (6d):</text>
+  <text x="710" y="624" font-size="10" font-weight="600" fill="#334155">s_base, s_main, s_aux</text>
+  <text x="710" y="639" font-size="10" font-weight="600" fill="#334155">rel, z-score, softmax</text>
+  <line x1="710" y1="651" x2="890" y2="651" stroke="#BAE6FD" stroke-width="1.2"/>
+  <text x="710" y="670" font-size="10.5" font-weight="700" fill="#0F766E">QB-Norm &amp; Struct (6d):</text>
+  <text x="710" y="686" font-size="10" font-weight="600" fill="#334155">s−bg_top50, z, rel</text>
+  <text x="710" y="701" font-size="10" font-weight="600" fill="#334155">bg_top50 (hubness)</text>
+  <text x="710" y="716" font-size="10" font-weight="600" fill="#334155">recip_density, norm_rank</text>
+  <text x="800" y="738" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0369A1">Train bank (≤8192)</text>
+
+  <!-- Card 2: +2d Zero-Init Semantic Residual -->
+  <rect x="915" y="564" width="186" height="186" rx="10" fill="#FAF5FF" stroke="#7C3AED" stroke-width="1.6"/>
+  <use href="#icon-flame" x="1074" y="571"/>
+  <text x="996" y="586" text-anchor="middle" font-size="11.5" font-weight="800" fill="#4C1D95">1b. Sem Proj (+2d)</text>
+  <text x="1008" y="608" text-anchor="middle" font-size="10.2" font-weight="700" fill="#6D28D9">525.3K · ZERO-INIT</text>
+  <rect x="922" y="620" width="172" height="32" rx="6" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.2"/>
+  <text x="1008" y="640" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4C1D95">q_sem=norm(q+W_q·D(q))</text>
+  <rect x="922" y="658" width="172" height="32" rx="6" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.2"/>
+  <text x="1008" y="678" text-anchor="middle" font-size="9.5" font-weight="700" fill="#4C1D95">c_sem=norm(c+W_c·D(c))</text>
+  <text x="1008" y="709" text-anchor="middle" font-size="10.5" font-weight="800" fill="#5B21B6">[s_sem, s_sem−s_main]</text>
+  <text x="1008" y="726" text-anchor="middle" font-size="9.8" font-weight="700" fill="#C2410C">Drop=0.3 · lr=4e-5</text>
+  <text x="1008" y="741" text-anchor="middle" font-size="9.5" font-weight="600" fill="#64748B">wd=2e-2 · W_q,W_c=0</text>
+
+  <!-- Card 3: 4d Edge Features + Mini Reciprocal Graph -->
+  <rect x="1113" y="564" width="190" height="186" rx="10" fill="#ECFDF5" stroke="#059669" stroke-width="1.6"/>
+  <text x="1208" y="586" text-anchor="middle" font-size="12" font-weight="800" fill="#065F46">1c. Edge Feats (4d)</text>
+  <text x="1126" y="606" font-size="10" font-weight="700" fill="#334155">• a_main, a_aux (cos)</text>
+  <text x="1126" y="622" font-size="10" font-weight="700" fill="#047857">• j_recip (Jaccard)</text>
+  <text x="1126" y="638" font-size="10" font-weight="700" fill="#047857">• m_recip ∈ {0, 1}</text>
+  <!-- Mini 4-node graph -->
+  <rect x="1125" y="648" width="166" height="90" rx="7" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+  <line x1="1156" y1="674" x2="1210" y2="674" stroke="#059669" stroke-width="2.2"/>
+  <line x1="1156" y1="674" x2="1183" y2="710" stroke="#059669" stroke-width="2.2"/>
+  <line x1="1210" y1="674" x2="1183" y2="710" stroke="#059669" stroke-width="2.2"/>
+  <line x1="1210" y1="674" x2="1264" y2="695" stroke="#EF4444" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <circle cx="1156" cy="674" r="11" fill="#10B981" stroke="#065F46" stroke-width="1.5"/>
+  <text x="1156" y="678" text-anchor="middle" font-size="9" font-weight="800" fill="#FFF">c3</text>
+  <circle cx="1210" cy="674" r="11" fill="#3B82F6" stroke="#1E3A8A" stroke-width="1.5"/>
+  <text x="1210" y="678" text-anchor="middle" font-size="9" font-weight="800" fill="#FFF">c1</text>
+  <circle cx="1183" cy="710" r="11" fill="#8B5CF6" stroke="#4C1D95" stroke-width="1.5"/>
+  <text x="1183" y="714" text-anchor="middle" font-size="9" font-weight="800" fill="#FFF">c5</text>
+  <circle cx="1264" cy="695" r="11" fill="#F97316" stroke="#9A3412" stroke-width="1.5"/>
+  <text x="1264" y="699" text-anchor="middle" font-size="8.5" font-weight="800" fill="#FFF">hub</text>
+  <text x="1248" y="666" text-anchor="middle" font-size="8.5" font-weight="700" fill="#DC2626">1-way</text>
+  <text x="1238" y="730" text-anchor="middle" font-size="8.5" font-weight="700" fill="#059669">━━ 2-way mutual</text>
+
+  <!-- Concat node_in chip -->
+  <line x1="800" y1="750" x2="800" y2="764" stroke="#2563EB" stroke-width="1.8"/>
+  <line x1="1008" y1="750" x2="1008" y2="764" stroke="#7C3AED" stroke-width="1.8"/>
+  <polyline points="800,764 904,764 904,772" fill="none" stroke="#2563EB" stroke-width="1.8"/>
+  <polyline points="1008,764 904,764" fill="none" stroke="#7C3AED" stroke-width="1.8"/>
+  <rect x="752" y="772" width="304" height="28" rx="7" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.5"/>
+  <text x="904" y="790" text-anchor="middle" font-size="11.5" font-weight="800" fill="#1E3A8A">node_in: Linear(14→64) + LN  →  X₀ ∈ ℝ<tspan baseline-shift="super" font-size="8.5">K×64</tspan></text>
+  <line x1="904" y1="800" x2="904" y2="816" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+
+  <!-- Clean dashed green E edge path directly into Edge MLP -->
+  <polyline points="1208,750 1208,786 1068,786 1068,940 982,940" fill="none" stroke="#059669" stroke-width="1.8" stroke-dasharray="5,3" marker-end="url(#arr-emerald)"/>
+  <rect x="1116" y="777" width="60" height="17" rx="4" fill="#ECFDF5" stroke="#059669" stroke-width="1"/>
+  <text x="1146" y="789" text-anchor="middle" font-size="9.5" font-weight="800" fill="#065F46">E [K×K×4]</text>
+
+  <!-- Section 2: 2-Layer Edge-Biased Graph Transformer -->
+  <rect x="697" y="820" width="606" height="240" rx="12" fill="#FAF5FF" stroke="#7C3AED" stroke-width="2" stroke-dasharray="8,4"/>
+  <use href="#icon-flame" x="1270" y="829"/>
+  <text x="714" y="844" font-size="13" font-weight="800" fill="#4C1D95">2. Edge-Biased Graph Transformer × 2 Layers (d=64, 4h, 68.5K)</text>
+
+  <!-- Sub-block 1: Edge-Biased MHSA -->
+  <path d="M 716 892 L 716 862 Q 716 855 724 855 L 1094 855 Q 1102 855 1102 862 L 1102 878" fill="none" stroke="#6D28D9" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+  <rect x="724" y="870" width="46" height="44" rx="7" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="747" y="897" text-anchor="middle" font-size="12" font-weight="800" fill="#0F172A">LN</text>
+  <line x1="770" y1="892" x2="788" y2="892" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="794" y="866" width="182" height="52" rx="8" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="885" y="888" text-anchor="middle" font-size="12" font-weight="800" fill="#4C1D95">Edge-Biased MHSA</text>
+  <text x="885" y="906" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5B21B6">QKᵀ/√16 + B<tspan baseline-shift="sub" font-size="8">edge</tspan> (4h)</text>
+  <!-- Edge MLP -->
+  <rect x="794" y="926" width="182" height="28" rx="6" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
+  <text x="885" y="944" text-anchor="middle" font-size="10.5" font-weight="800" fill="#065F46">Edge MLP(4→16→4)</text>
+  <line x1="885" y1="926" x2="885" y2="920" stroke="#059669" stroke-width="1.8" marker-end="url(#arr-emerald)"/>
+
+  <line x1="976" y1="892" x2="994" y2="892" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="1000" y="870" width="62" height="44" rx="7" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <text x="1031" y="890" text-anchor="middle" font-size="10.5" font-weight="800" fill="#C2410C">Drop</text>
+  <text x="1031" y="904" text-anchor="middle" font-size="10" font-weight="700" fill="#7C2D12">0.1</text>
+  <line x1="1062" y1="892" x2="1088" y2="892" stroke="#334155" stroke-width="1.8"/>
+  <circle cx="1102" cy="892" r="12" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <path d="M1096 892 L1108 892 M1102 886 L1102 898" stroke="#6D28D9" stroke-width="2"/>
+
+  <!-- Edge-Biased Attention Heatmap -->
+  <g transform="translate(1152, 858)">
+    <rect x="0" y="0" width="136" height="114" rx="9" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.5"/>
+    <text x="68" y="17" text-anchor="middle" font-size="10.5" font-weight="800" fill="#065F46">Edge-Biased Attn</text>
+    <g transform="translate(28, 24)">
+      <rect x="0" y="0" width="16" height="14" fill="#059669" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="0" width="16" height="14" fill="#A7F3D0" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="0" width="16" height="14" fill="#10B981" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="0" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="0" width="16" height="14" fill="#D1FAE5" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="14" width="16" height="14" fill="#A7F3D0" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="14" width="16" height="14" fill="#0EA5E9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="14" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="14" width="16" height="14" fill="#E2E8F0" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="14" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="28" width="16" height="14" fill="#10B981" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="28" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="28" width="16" height="14" fill="#059669" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="28" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="28" width="16" height="14" fill="#10B981" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="42" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="42" width="16" height="14" fill="#E2E8F0" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="42" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="42" width="16" height="14" fill="#F59E0B" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="42" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+
+      <rect x="0" y="56" width="16" height="14" fill="#D1FAE5" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="16" y="56" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="32" y="56" width="16" height="14" fill="#10B981" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="48" y="56" width="16" height="14" fill="#F1F5F9" stroke="#FFF" stroke-width="0.8"/>
+      <rect x="64" y="56" width="16" height="14" fill="#059669" stroke="#FFF" stroke-width="0.8"/>
+    </g>
+    <text x="68" y="106" text-anchor="middle" font-size="9.5" font-weight="700" fill="#047857">k-Recip &amp; A_aux guided</text>
+  </g>
+
+  <!-- Snake arrow -> FFN -->
+  <polyline points="1102,904 1102,962 716,962 716,1012 720,1012" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <path d="M 716 1012 L 716 975 Q 716 969 724 969 L 1094 969 Q 1102 969 1102 975 L 1102 990" fill="none" stroke="#6D28D9" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+
+  <!-- Sub-block 2: FFN -->
+  <rect x="724" y="990" width="46" height="44" rx="7" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+  <text x="747" y="1017" text-anchor="middle" font-size="12" font-weight="800" fill="#0F172A">LN</text>
+  <line x1="770" y1="1012" x2="788" y2="1012" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="794" y="986" width="182" height="52" rx="8" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="885" y="1008" text-anchor="middle" font-size="12" font-weight="800" fill="#4C1D95">FFN (GELU)</text>
+  <text x="885" y="1026" text-anchor="middle" font-size="11" font-weight="600" fill="#5B21B6">64 → 128 → 64</text>
+  <line x1="976" y1="1012" x2="994" y2="1012" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="1000" y="990" width="62" height="44" rx="7" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.4" stroke-dasharray="4,3"/>
+  <text x="1031" y="1010" text-anchor="middle" font-size="10.5" font-weight="800" fill="#C2410C">Drop</text>
+  <text x="1031" y="1024" text-anchor="middle" font-size="10" font-weight="700" fill="#7C2D12">0.1</text>
+  <line x1="1062" y1="1012" x2="1088" y2="1012" stroke="#334155" stroke-width="1.8"/>
+  <circle cx="1102" cy="1012" r="12" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/>
+  <path d="M1096 1012 L1108 1012 M1102 1006 L1102 1018" stroke="#6D28D9" stroke-width="2"/>
+  <line x1="1114" y1="1012" x2="1146" y2="1012" stroke="#334155" stroke-width="1.8" marker-end="url(#arr-slate)"/>
+  <rect x="1152" y="990" width="136" height="44" rx="8" fill="#FFFFFF" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="1220" y="1010" text-anchor="middle" font-size="12" font-weight="800" fill="#4C1D95">out_norm</text>
+  <text x="1220" y="1026" text-anchor="middle" font-size="10" font-weight="600" fill="#64748B">LayerNorm(64)</text>
+
+  <!-- Down arrow -> Section 3 -->
+  <line x1="1220" y1="1034" x2="1220" y2="1069" stroke="#7C3AED" stroke-width="2"/>
+  <polyline points="1220,1069 758,1069 758,1084" fill="none" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+
+  <!-- Section 3: Zero-Init Residual Scoring -->
+  <rect x="697" y="1090" width="122" height="82" rx="9" fill="#F8FAFC" stroke="#7C3AED" stroke-width="1.5"/>
+  <text x="758" y="1116" text-anchor="middle" font-size="12.5" font-weight="800" fill="#4C1D95">3. H₂</text>
+  <text x="758" y="1136" text-anchor="middle" font-size="11.5" font-weight="700" fill="#6D28D9">ℝ<tspan baseline-shift="super" font-size="8.5">K×64</tspan></text>
+  <text x="758" y="1156" text-anchor="middle" font-size="10" font-weight="600" fill="#64748B">node states</text>
+
+  <line x1="819" y1="1131" x2="838" y2="1131" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+
+  <rect x="844" y="1090" width="136" height="82" rx="9" fill="#F3E8FF" stroke="#7C3AED" stroke-width="1.8"/>
+  <use href="#icon-flame" x="954" y="1096"/>
+  <text x="908" y="1118" text-anchor="middle" font-size="12.5" font-weight="800" fill="#4C1D95">delta_head</text>
+  <text x="912" y="1136" text-anchor="middle" font-size="10.5" font-weight="600" fill="#5B21B6">Linear(64→1)</text>
+  <text x="912" y="1154" text-anchor="middle" font-size="10.5" font-weight="800" fill="#059669">ZERO-INIT</text>
+
+  <line x1="980" y1="1131" x2="998" y2="1131" stroke="#7C3AED" stroke-width="2" marker-end="url(#arr-purple)"/>
+
+  <rect x="1004" y="1098" width="90" height="66" rx="8" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.5"/>
+  <text x="1049" y="1126" text-anchor="middle" font-size="11.5" font-weight="800" fill="#9A3412">0.5·tanh</text>
+  <text x="1049" y="1146" text-anchor="middle" font-size="11" font-weight="700" fill="#C2410C">→ Δ<tspan font-style="italic">s</tspan></text>
+
+  <line x1="1094" y1="1131" x2="1104" y2="1131" stroke="#EA580C" stroke-width="2"/>
+  <circle cx="1118" cy="1131" r="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.8"/>
+  <path d="M1112 1131 L1124 1131 M1118 1125 L1118 1137" stroke="#059669" stroke-width="2"/>
+  <rect x="1078" y="1182" width="80" height="28" rx="6" fill="#E0F2FE" stroke="#0284C7" stroke-width="1.4"/>
+  <text x="1118" y="1200" text-anchor="middle" font-size="11" font-weight="800" fill="#0369A1">s_base</text>
+  <line x1="1118" y1="1182" x2="1118" y2="1147" stroke="#0284C7" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+  <line x1="1130" y1="1131" x2="1146" y2="1131" stroke="#059669" stroke-width="2" marker-end="url(#arr-emerald)"/>
+
+  <!-- Residual Score Bars -->
+  <rect x="1152" y="1080" width="151" height="138" rx="10" fill="#ECFDF5" stroke="#059669" stroke-width="1.8"/>
+  <text x="1227" y="1101" text-anchor="middle" font-size="12" font-weight="800" fill="#065F46"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">rel</tspan> = <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">base</tspan> + Δ<tspan font-style="italic">s</tspan></text>
+  <g transform="translate(1165, 1114)">
+    <text x="0" y="10" font-size="10" font-weight="700" fill="#334155">#1</text>
+    <rect x="22" y="1" width="66" height="10" rx="2" fill="#93C5FD"/>
+    <rect x="74" y="1" width="14" height="10" rx="2" fill="#EF4444" fill-opacity="0.72" stroke="#DC2626" stroke-width="0.9"/>
+    <text x="0" y="29" font-size="10" font-weight="700" fill="#334155">#2</text>
+    <rect x="22" y="20" width="58" height="10" rx="2" fill="#93C5FD"/>
+    <rect x="72" y="20" width="8" height="10" rx="2" fill="#EF4444" fill-opacity="0.72" stroke="#DC2626" stroke-width="0.9"/>
+    <text x="0" y="48" font-size="10" font-weight="800" fill="#059669">#3✓</text>
+    <rect x="26" y="39" width="50" height="10" rx="2" fill="#93C5FD"/>
+    <rect x="76" y="39" width="40" height="10" rx="2" fill="#10B981" stroke="#047857" stroke-width="0.9"/>
+    <text x="0" y="67" font-size="10" font-weight="700" fill="#334155">#4</text>
+    <rect x="22" y="58" width="42" height="10" rx="2" fill="#93C5FD"/>
+    <text x="0" y="86" font-size="10" font-weight="700" fill="#334155">#<tspan font-style="italic">K</tspan></text>
+    <rect x="22" y="77" width="28" height="10" rx="2" fill="#93C5FD"/>
+  </g>
+  <text x="1227" y="1210" text-anchor="middle" font-size="9.5" font-weight="700" fill="#047857">blue=base · grn/red=Δs</text>
+
+  <!-- Note bar -->
+  <rect x="697" y="1182" width="370" height="36" rx="8" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.3"/>
+  <text x="882" y="1205" text-anchor="middle" font-size="11" font-weight="800" fill="#065F46">Ep 0 Identity: Δ<tspan font-style="italic">s</tspan> ≡ 0  ·  Bounded: |Δ<tspan font-style="italic">s</tspan>| &lt; 0.5</text>
+
+
+  <!-- ========================================================================= -->
+  <!-- PANEL (d): DECOUPLED TRAINING VS. TRI-SCORE INFERENCE FUSION              -->
+  <!-- ========================================================================= -->
+  <rect x="1345" y="514" width="635" height="726" rx="14" fill="#FFFFFF" stroke="#EA580C" stroke-width="2.4"/>
+  <text x="1365" y="546" font-size="19.5" font-weight="800" fill="#0F172A">(d) Decoupled Training vs. Tri-Score Fusion</text>
+
+  <!-- TOP SUB-BOX: TRAINING ONLY -->
+  <rect x="1365" y="564" width="595" height="314" rx="12" fill="#FFFBEB" stroke="#F59E0B" stroke-width="2"/>
+  <text x="1384" y="592" font-size="15.5" font-weight="800" fill="#9A3412">Training Only: Decoupled Listwise Objectives</text>
+
+  <!-- CST Loss Mini-Card -->
+  <rect x="1384" y="610" width="272" height="122" rx="10" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.6"/>
+  <text x="1520" y="633" text-anchor="middle" font-size="13" font-weight="800" fill="#4C1D95">Stream 1: CST Objective</text>
+  <g transform="translate(1404, 646)">
+    <rect x="0" y="20" width="14" height="22" rx="2" fill="#C4B5FD"/>
+    <rect x="19" y="26" width="14" height="16" rx="2" fill="#DDD6FE"/>
+    <rect x="38" y="4" width="14" height="38" rx="2" fill="#7C3AED"/>
+    <rect x="57" y="30" width="14" height="12" rx="2" fill="#DDD6FE"/>
+    <rect x="76" y="14" width="14" height="28" rx="2" fill="#8B5CF6"/>
+  </g>
+  <text x="1584" y="665" text-anchor="middle" font-size="11.5" font-weight="800" fill="#5B21B6">L<tspan baseline-shift="sub" font-size="8.5">CST</tspan> = L<tspan baseline-shift="sub" font-size="8.5">CE</tspan>(<tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">ctx</tspan>/τ)</text>
+  <text x="1584" y="685" text-anchor="middle" font-size="10.2" font-weight="600" fill="#64748B">Multi-pos + LS (0.05)</text>
+  <text x="1520" y="716" text-anchor="middle" font-size="11" font-weight="700" fill="#4C1D95">AdamW: lr = 2e-4 · wd = 1e-3</text>
+
+  <!-- EBGR Loss Mini-Card -->
+  <rect x="1670" y="610" width="272" height="122" rx="10" fill="#FFFFFF" stroke="#6EE7B7" stroke-width="1.6"/>
+  <text x="1806" y="633" text-anchor="middle" font-size="13" font-weight="800" fill="#065F46">Stream 2: EBGR Objective</text>
+  <g transform="translate(1690, 646)">
+    <rect x="0" y="36" width="14" height="6" rx="2" fill="#D1FAE5"/>
+    <rect x="19" y="36" width="14" height="6" rx="2" fill="#D1FAE5"/>
+    <rect x="38" y="2" width="14" height="40" rx="2" fill="#059669"/>
+    <rect x="57" y="36" width="14" height="6" rx="2" fill="#D1FAE5"/>
+    <rect x="76" y="16" width="14" height="26" rx="2" fill="#34D399"/>
+  </g>
+  <text x="1868" y="662" text-anchor="middle" font-size="10.8" font-weight="800" fill="#047857">0.5·L<tspan baseline-shift="sub" font-size="7.5">CE</tspan>+0.5·L<tspan baseline-shift="sub" font-size="7.5">MIL</tspan></text>
+  <text x="1868" y="681" text-anchor="middle" font-size="10.5" font-weight="700" fill="#C2410C">+ 0.05·mean(Δ<tspan font-style="italic">s</tspan>²)</text>
+  <text x="1806" y="716" text-anchor="middle" font-size="11" font-weight="700" fill="#065F46">2-LR: 1e-3 (Graph) / 4e-5 (Sem)</text>
+
+  <!-- Decoupled Rationale Box -->
+  <rect x="1384" y="746" width="558" height="72" rx="8" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.4"/>
+  <text x="1400" y="768" font-size="11.5" font-weight="700" fill="#78350F">• Zero gradient interference between 512d CST &amp; 64d EBGR streams.</text>
+  <text x="1400" y="789" font-size="11.5" font-weight="700" fill="#78350F">• CST learns query-gallery contrast; EBGR learns hubness &amp; reciprocal graph.</text>
+  <text x="1400" y="809" font-size="11.2" font-weight="600" fill="#92400E">• Only active queries (1 ≤ #pos &lt; K) contribute; warmup 2 + cosine 20 ep.</text>
+
+  <rect x="1384" y="828" width="558" height="34" rx="8" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="1663" y="850" text-anchor="middle" font-size="11.5" font-weight="800" fill="#B45309">Train Only: Multi-View M=5 · Rank-Drop 0.5 · Drop 0.3/0.1 · Same-PID QB Mask</text>
+
+  <!-- BOTTOM SUB-BOX: INFERENCE ONLY -->
+  <rect x="1365" y="896" width="595" height="326" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="2"/>
+  <text x="1384" y="924" font-size="15.5" font-weight="800" fill="#065F46">Inference Only: Tri-Score Fusion &amp; Boundary Shift</text>
+
+  <!-- Tri-Score Convex Fusion Visual -->
+  <rect x="1384" y="940" width="558" height="72" rx="9" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.5"/>
+  <text x="1400" y="965" font-size="11.5" font-weight="800" fill="#0369A1">w<tspan baseline-shift="sub" font-size="7.5">base</tspan>·s<tspan baseline-shift="sub" font-size="7.5">base</tspan></text>
+  <g transform="translate(1458, 954) scale(0.68, 0.9)"><use href="#vec-blue"/></g>
+  <circle cx="1529" cy="960" r="8.5" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <path d="M1525 960 L1533 960 M1529 956 L1529 964" stroke="#059669" stroke-width="1.8"/>
+  <text x="1544" y="965" font-size="11.5" font-weight="800" fill="#5B21B6">w<tspan baseline-shift="sub" font-size="7.5">ctx</tspan>·s<tspan baseline-shift="sub" font-size="7.5">ctx</tspan></text>
+  <g transform="translate(1596, 954) scale(0.68, 0.9)"><use href="#vec-purple"/></g>
+  <circle cx="1667" cy="960" r="8.5" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+  <path d="M1663 960 L1671 960 M1667 956 L1667 964" stroke="#059669" stroke-width="1.8"/>
+  <text x="1682" y="965" font-size="11.5" font-weight="800" fill="#047857">w<tspan baseline-shift="sub" font-size="7.5">rel</tspan>·s<tspan baseline-shift="sub" font-size="7.5">rel</tspan></text>
+  <g transform="translate(1734, 954) scale(0.68, 0.9)"><use href="#vec-teal"/></g>
+  <line x1="1800" y1="960" x2="1834" y2="960" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-emerald)"/>
+  <text x="1844" y="965" font-size="13.5" font-weight="800" fill="#065F46">s<tspan baseline-shift="sub" font-size="9">final</tspan></text>
+  <text x="1663" y="997" text-anchor="middle" font-size="11.5" font-weight="700" fill="#047857">Convex combination: Σ w<tspan baseline-shift="sub" font-size="8">i</tspan> = 1, w<tspan baseline-shift="sub" font-size="8">i</tspan> ≥ 0  (preserves backbone &amp; dual-stream strengths)</text>
+
+  <!-- 1D Score-Line Boundary Shifting Diagram -->
+  <rect x="1384" y="1022" width="558" height="138" rx="9" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.5"/>
+  <text x="1400" y="1043" font-size="13" font-weight="800" fill="#065F46">Top-<tspan font-style="italic">K</tspan> Boundary Shift (Exact Tail Preservation):</text>
+  <text x="1400" y="1062" font-size="12" font-weight="600" fill="#334155">shifted = <tspan font-style="italic">s</tspan> − min(<tspan font-style="italic">s</tspan>) + <tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8.5">K+1</tspan> + 1e-4  ⇒  Top-<tspan font-style="italic">K</tspan> never drops below rank <tspan font-style="italic">K</tspan></text>
+
+  <line x1="1405" y1="1124" x2="1922" y2="1124" stroke="#475569" stroke-width="2" marker-end="url(#arr-slate)"/>
+  <circle cx="1430" cy="1124" r="5" fill="#94A3B8"/>
+  <circle cx="1462" cy="1124" r="5" fill="#94A3B8"/>
+  <circle cx="1500" cy="1124" r="5" fill="#94A3B8"/>
+  <circle cx="1534" cy="1124" r="5" fill="#94A3B8"/>
+  <circle cx="1576" cy="1124" r="6" fill="#64748B"/>
+  <text x="1495" y="1149" text-anchor="middle" font-size="11.5" font-weight="700" fill="#64748B">Non-Top-<tspan font-style="italic">K</tspan> (rank <tspan font-style="italic">K</tspan>+1..<tspan font-style="italic">N</tspan>)</text>
+
+  <line x1="1608" y1="1094" x2="1608" y2="1152" stroke="#DC2626" stroke-width="2.2" stroke-dasharray="5,3"/>
+  <text x="1608" y="1088" text-anchor="middle" font-size="11" font-weight="800" fill="#DC2626"><tspan font-style="italic">s</tspan><tspan baseline-shift="sub" font-size="8">K+1</tspan> (outside_max)</text>
+  <text x="1640" y="1112" text-anchor="middle" font-size="11" font-weight="800" fill="#059669">+1e-4</text>
+
+  <circle cx="1672" cy="1124" r="6" fill="#A78BFA" stroke="#6D28D9" stroke-width="1.5"/>
+  <circle cx="1712" cy="1124" r="6" fill="#8B5CF6" stroke="#5B21B6" stroke-width="1.5"/>
+  <circle cx="1756" cy="1124" r="6" fill="#8B5CF6" stroke="#5B21B6" stroke-width="1.5"/>
+  <circle cx="1804" cy="1124" r="6" fill="#7C3AED" stroke="#4C1D95" stroke-width="1.5"/>
+  <circle cx="1878" cy="1124" r="7.5" fill="#10B981" stroke="#065F46" stroke-width="1.8"/>
+  <text x="1878" y="1108" text-anchor="middle" font-size="11" font-weight="800" fill="#059669">#1 ✓</text>
+  <text x="1775" y="1149" text-anchor="middle" font-size="11.5" font-weight="800" fill="#065F46">Shifted Top-<tspan font-style="italic">K</tspan> (R@<tspan font-style="italic">K</tspan> preserved 100%)</text>
+
+  <rect x="1384" y="1170" width="558" height="38" rx="8" fill="#D1FAE5" stroke="#10B981" stroke-width="1.2"/>
+  <text x="1663" y="1194" text-anchor="middle" font-size="12" font-weight="800" fill="#065F46">Eval Mode: Dropouts OFF · Inductive Train QB-Norm · Total: 2.97M params</text>
+</svg>
