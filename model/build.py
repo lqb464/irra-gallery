@@ -31,7 +31,6 @@ class IRRA(nn.Module):
                 dropout=getattr(args, 'rerank_dropout', 0.2),
                 use_rank_embed=not getattr(args, 'disable_rank_embed', False),
                 rank_embed_dropout=getattr(args, 'rank_embed_dropout', 0.5),
-                feat_noise=getattr(args, 'rerank_feat_noise', 0.01),
                 label_smoothing=getattr(args, 'rerank_label_smoothing', 0.0),
                 use_type_embed=not getattr(args, 'disable_type_embed', False),
                 use_transformer=(

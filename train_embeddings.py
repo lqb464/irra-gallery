@@ -132,12 +132,12 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--rerank_temperature", type=float, default=0.07)
     parser.add_argument("--rerank_dropout", type=float, default=0.3)
     parser.add_argument("--disable_type_embed", action="store_true",
-                        help="disable learnable modality type embeddings (component b)")
-    parser.add_argument("--disable_rank_embed", action="store_true")
+                        help="disable learnable modality type embeddings (component a)")
+    parser.add_argument("--disable_rank_embed", action="store_true",
+                        help="disable learnable rank embeddings (component b)")
     parser.add_argument("--disable_transformer", action="store_true",
-                        help="disable Transformer encoder block (component d); falls back to linear out_proj")
+                        help="disable Transformer encoder block (component c); falls back to linear out_proj")
     parser.add_argument("--rank_embed_dropout", type=float, default=0.5)
-    parser.add_argument("--rerank_feat_noise", type=float, default=0.01)
     parser.add_argument("--rerank_label_smoothing", type=float, default=0.05)
 
     ######################## solver & scheduler (defaults: bs=256, 20 epochs) ########################
@@ -213,7 +213,6 @@ class EmbeddingReranker(nn.Module):
             dropout=args.rerank_dropout,
             use_rank_embed=not args.disable_rank_embed,
             rank_embed_dropout=args.rank_embed_dropout,
-            feat_noise=args.rerank_feat_noise,
             label_smoothing=args.rerank_label_smoothing,
             use_type_embed=not args.disable_type_embed,
             use_transformer=(not args.disable_transformer and args.memory_layers > 0),
@@ -783,14 +782,12 @@ def main() -> None:
     model = EmbeddingReranker(args, candidate_topk=train_topk).to(device)
     total_params = sum(p.numel() for p in model.gallery_context.parameters() if p.requires_grad)
     active_parts = []
-    if args.rerank_feat_noise > 0.0:
-        active_parts.append("a")
     if not args.disable_type_embed:
-        active_parts.append("b")
+        active_parts.append("a")
     if not args.disable_rank_embed:
-        active_parts.append("c")
+        active_parts.append("b")
     if not args.disable_transformer and args.memory_layers > 0:
-        active_parts.append("d")
+        active_parts.append("c")
     comp_tag = "+".join(active_parts) if active_parts else "none"
 
     train_logger.info(

@@ -38,7 +38,6 @@ class GalleryContext(nn.Module):
         dropout: float = 0.2,
         use_rank_embed: bool = True,
         rank_embed_dropout: float = 0.5,
-        feat_noise: float = 0.01,
         label_smoothing: float = 0.0,
         use_type_embed: bool = True,
         use_transformer: bool = True,
@@ -57,8 +56,6 @@ class GalleryContext(nn.Module):
             raise ValueError("rank_embed_dropout must be in [0, 1]")
         if not (0.0 <= label_smoothing < 1.0):
             raise ValueError("label_smoothing must be in [0, 1)")
-        if feat_noise < 0.0:
-            raise ValueError("feat_noise must be non-negative")
         if alpha_cal_weight < 0.0:
             raise ValueError("alpha_cal_weight must be non-negative")
 
@@ -72,7 +69,6 @@ class GalleryContext(nn.Module):
         self.neighbor_k = neighbor_k
         self.rerank_temperature = rerank_temperature
         self.rank_embed_dropout = rank_embed_dropout
-        self.feat_noise = feat_noise
         self.label_smoothing = label_smoothing
         self.alpha_cal_weight = float(alpha_cal_weight)
 
@@ -265,14 +261,6 @@ class GalleryContext(nn.Module):
 
         q_norm = self._normalize(queries).to(device=target_device, dtype=dtype)
         c_norm = self._normalize(candidates).to(device=target_device, dtype=dtype)
-
-        if self.training and self.feat_noise > 0.0:
-            q_norm = self._normalize(
-                q_norm + torch.randn_like(q_norm) * self.feat_noise
-            ).to(dtype=dtype)
-            c_norm = self._normalize(
-                c_norm + torch.randn_like(c_norm) * self.feat_noise
-            ).to(dtype=dtype)
 
         seq = torch.cat([q_norm.unsqueeze(1), c_norm], dim=1)  # [B, 1+K, D]
         batch_size, seq_len, _ = seq.shape

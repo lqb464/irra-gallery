@@ -225,6 +225,9 @@ def build_old_gc(
     label_smoothing: float = 0.05,
     rerank_temperature: float = 0.07,
     rerank_alpha: float = 0.2,
+    use_type_embed: bool = True,
+    use_rank_embed: bool = True,
+    use_transformer: bool = True,
 ) -> GalleryContext:
     return GalleryContext(
         embed_dim=embed_dim,
@@ -234,12 +237,11 @@ def build_old_gc(
         rerank_alpha=rerank_alpha,
         rerank_temperature=rerank_temperature,
         dropout=dropout,
-        use_rank_embed=True,
+        use_rank_embed=use_rank_embed,
         rank_embed_dropout=rank_embed_dropout,
-        feat_noise=0.0,
         label_smoothing=label_smoothing,
-        use_type_embed=True,
-        use_transformer=True,
+        use_type_embed=use_type_embed,
+        use_transformer=use_transformer,
     )
 
 
@@ -794,10 +796,14 @@ def train_old_gc_full(
     exact_ranker: TopKExactRanker,
     alphas: List[float],
     device: torch.device,
+    use_type_embed: bool = True,
+    use_rank_embed: bool = True,
+    use_transformer: bool = True,
+    run_tag: str = "old_gc",
 ) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
-    """Method 0a: Standalone GalleryContext (b+c+d) saving best_a02, best_a0, best_map, best_sweep."""
+    """Train GalleryContext (default full CST: a=Type + b=Rank + c=Transformer); saves best_a02, best_a0, best_map, best_sweep."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.old_gc")
+    logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.{run_tag}")
     set_seed(args.seed)
 
     g_raw = train_split["gallery_feats"]
@@ -810,13 +816,16 @@ def train_old_gc_full(
         "embed_dim": embed_dim, "candidate_topk": k, "memory_layers": 1,
         "dropout": args.gc_dropout, "rank_embed_dropout": args.gc_rank_dropout,
         "label_smoothing": args.label_smoothing, "rerank_temperature": args.temperature,
-        "feat_noise": 0.0, "use_type_embed": True, "use_rank_embed": True, "use_transformer": True,
+        "use_type_embed": use_type_embed, "use_rank_embed": use_rank_embed, "use_transformer": use_transformer,
     }
     model = build_old_gc(
         embed_dim=embed_dim, k=k,
         dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
         label_smoothing=args.label_smoothing, rerank_temperature=args.temperature,
         rerank_alpha=0.2,
+        use_type_embed=use_type_embed,
+        use_rank_embed=use_rank_embed,
+        use_transformer=use_transformer,
     ).to(device)
     params = count_params(model)
     optimizer, scheduler = build_old_gc_optimizer(
@@ -824,8 +833,11 @@ def train_old_gc_full(
         gc_bias_lr_factor=args.gc_bias_lr_factor, gc_weight_decay=args.gc_weight_decay,
         num_epoch=args.num_epoch, warmup_epochs=args.warmup_epochs,
     )
-    print(f"\n--- [old_gc] {baseline}/{ds_name} | params={params:,} | lr={args.gc_lr*args.gc_lr_factor:.1e} ---")
-    logger.info(f"old_gc params={params:,} lr={args.gc_lr}*{args.gc_lr_factor} wd={args.gc_weight_decay} K={k}")
+    print(f"\n--- [{run_tag}] {baseline}/{ds_name} | params={params:,} | lr={args.gc_lr*args.gc_lr_factor:.1e} ---")
+    logger.info(
+        f"{run_tag} params={params:,} type={use_type_embed} rank={use_rank_embed} "
+        f"trans={use_transformer} lr={args.gc_lr}*{args.gc_lr_factor} wd={args.gc_weight_decay} K={k}"
+    )
 
     best_a0 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}
     best_a02 = {"R1": -1.0, "R1_ep": 0, "R5_at_R1": 0.0, "mAP": -1.0, "mAP_ep": 0}

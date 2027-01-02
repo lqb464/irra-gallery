@@ -54,8 +54,6 @@ def get_args():
                         help="disable Transformer encoder block")
     parser.add_argument("--rank_embed_dropout", type=float, default=0.5,
                         help="probability of dropping rank embeddings per query during training to avoid Rank=1 shortcut learning")
-    parser.add_argument("--rerank_feat_noise", type=float, default=0.01,
-                        help="Gaussian noise std added to L2-normalized features during training to prevent memorizing cached embeddings")
     parser.add_argument("--rerank_label_smoothing", type=float, default=0.0,
                         help="label smoothing for listwise cross-entropy loss")
     parser.add_argument("--online_rerank_train", action="store_true",
