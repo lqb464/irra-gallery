@@ -116,8 +116,8 @@ def render_ablation_reports(
     header_lines = [
         f"HCR-Rerank 16-Config Component Ablation (2^4) | baseline={baseline} | dataset={ds_name}",
         "Components: (a) Type Embed (1.0K) | (b) Rank Embed (+drop 0.5, 5.6K) | (c) Contextual Transformer Block (LN+1L Trans+OutProj, 2.37M) | (d) EBGR / B2 (ce_mil, 593.8K)",
-        "Fixed setting: d=OFF -> a=0.2 | abl_08_d (pure EBGR) -> a=0.0 | d=ON (CST+EBGR) -> balanced w=(0.2, 0.6, 0.2) on raw cosine scores",
-        "Metrics: R5@R1 is strict at the best R@1 checkpoint; HCR mAP is measured on map_pair (best_mAP checkpoints).",
+        "Fixed setting: d=OFF -> a=0.2 | abl_08_d (pure EBGR) -> a=0.0 | d=ON (CST+EBGR) -> sweep_pair w=(0.2, 0.6, 0.2) on raw cosine scores",
+        "Metrics: R5@R1 is strict at the best R@1 checkpoint; HCR R@1/R@5 use sweep_pair (best_sweep), mAP uses map_pair (best_mAP).",
         f"Official Base (abl_00_none): R1={base_m[0]:.3f}, R5={base_m[1]:.3f}, R10={base_m[2]:.3f}, mAP={base_m[3]:.3f}, mINP={base_m[4]:.3f}",
         "",
         format_ascii_table(headers, ascii_rows, col_aligns=aligns),
@@ -129,7 +129,7 @@ def render_ablation_reports(
         f"# Phần 1: Component Ablation `2^4 = 16` cấu hình — `{baseline}` on `{ds_name}`",
         "",
         "> Thành phần: **`(a)`** Type Embed (`1.0K`) · **`(b)`** Rank Embed (`drop=0.5`, `5.6K`) · **`(c)`** Contextual Transformer Block (`Pre-LN + 1L Transformer + Output Proj`, `2.37M`) · **`(d)`** `EBGR / B2` (`ce_mil`, `593.8K`).",
-        "> Chuẩn đo: `abl_00_none` là `none (base)` (`0` params); `d=OFF` dùng `a=0.2`; `abl_08_d` là thuần `EBGR` (`a=0.0`); `d=ON` (`CST + EBGR`) dùng trọng số tĩnh cân bằng **`(0.2, 0.6, 0.2)`** (`raw`) cho cột cố định và quét 66 điểm cho cột Oracle/Sweep.",
+        "> Chuẩn đo: `abl_00_none` là `none (base)` (`0` params); `d=OFF` dùng `a=0.2`; `abl_08_d` là thuần `EBGR` (`a=0.0`); `d=ON` (`CST + EBGR`) dùng `sweep_pair` (`best_sweep + best_sweep`) tại trọng số tĩnh **`(0.2, 0.6, 0.2)`** (`raw`) cho cột cố định và quét 66 điểm cho cột Oracle/Sweep.",
         "> Mọi `R@5@R1` đều đo strict tại đúng checkpoint đạt đỉnh `R@1`; `mAP` của nhánh ghép lấy từ cặp checkpoint `best_mAP` (`map_pair`).",
         "",
         "| Run | Thành phần | Params | `ms/q` | Fixed R@1 (Δ) | R@5@R1 (Δ) | Fixed mAP (Δ) | Sweep/Oracle R@1 | Sweep/Oracle mAP |",
@@ -354,7 +354,7 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
     ep_caches = build_epoch_caches(train_split, aux_weight, k, args, device)
 
     # 1. Train (d) EBGR / B2 (ce_mil) ONCE
-    b2_summary, s_b2_a0, s_b2_map, _, b2_params, b2_ms = train_rel_model(
+    b2_summary, s_b2_a0, s_b2_map, s_b2_sw, b2_params, b2_ms = train_rel_model(
         "b2", "ce_mil", args, baseline, ds_name, out_dir / "abl_08_d_ebgr",
         train_split, ep_caches, test_cache, exact_ranker, alphas, device,
     )
@@ -386,7 +386,7 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
             raw_details[run_name] = base_row
             continue
 
-        gc_summary, s_old_a02, s_old_map, _, gc_params, gc_ms = train_old_gc_full(
+        gc_summary, s_old_a02, s_old_map, s_old_sw, gc_params, gc_ms = train_old_gc_full(
             args, baseline, ds_name, out_dir / run_name,
             train_split, ep_caches, test_cache, exact_ranker, alphas, device,
             use_type_embed=u_type,
@@ -403,14 +403,18 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
             exact_ranker, test_cache["base_topk"], s_old_a02, s_b2_a0,
             base_m, params=tot_params, ms_per_q=tot_ms, step=0.1,
         )
+        sweep_pair = evaluate_ensemble_scores(
+            exact_ranker, test_cache["base_topk"], s_old_sw, s_b2_sw,
+            base_m, params=tot_params, ms_per_q=tot_ms, step=0.1,
+        )
         map_pair = evaluate_ensemble_scores(
             exact_ranker, test_cache["base_topk"], s_old_map, s_b2_map,
             base_m, params=tot_params, ms_per_q=tot_ms, step=0.1,
         )
         f_name = FUSION_NAMES[run_name]
         f_comp = f"{comp}+d"
-        fusion_rows.append(_build_fusion_row(f_name, f_comp, tot_params, tot_ms, r1_pair, map_pair))
-        raw_details[f_name] = {"r1_pair": r1_pair, "map_pair": map_pair}
+        fusion_rows.append(_build_fusion_row(f_name, f_comp, tot_params, tot_ms, sweep_pair, map_pair))
+        raw_details[f_name] = {"sweep_pair": sweep_pair, "r1_pair": r1_pair, "map_pair": map_pair}
 
     all_rows = [*cst_rows, _build_ebgr_row(b2_summary), *fusion_rows]
     ascii_text, md_text = render_ablation_reports(baseline, ds_name, base_m, all_rows)

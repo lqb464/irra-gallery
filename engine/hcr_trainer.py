@@ -864,11 +864,14 @@ def load_external_old_gc(
         cand_sw = r1_ckpt.parent / "best_sweep.pth"
         sweep_ckpt = cand_sw if cand_sw.is_file() else None
     if sweep_ckpt is not None and sweep_ckpt.is_file():
-        ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
-        model.load_state_dict(_strip_gc_state_dict(ck_sw), strict=True)
-        s_old_sweep, _ = predict_old_gc_scores(
-            model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
-        )
+        if sweep_ckpt.resolve() == r1_ckpt.resolve():
+            s_old_sweep = s_old_a02
+        else:
+            ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
+            model.load_state_dict(_strip_gc_state_dict(ck_sw), strict=True)
+            s_old_sweep, _ = predict_old_gc_scores(
+                model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
+            )
     else:
         s_old_sweep = s_old_a02
 
@@ -981,14 +984,17 @@ def load_external_rel_model(
         cand_sw = r1_ckpt.parent / "best_sweep.pth"
         sweep_ckpt = cand_sw if cand_sw.is_file() else None
     if sweep_ckpt is not None and sweep_ckpt.is_file():
-        ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
-        sw_sd = ck_sw["model"] if isinstance(ck_sw, dict) and "model" in ck_sw else ck_sw
-        model.load_state_dict(sw_sd, strict=True)
-        s_b2_sw, _ = predict_rel_scores(
-            model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
-            test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
-            device,
-        )
+        if sweep_ckpt.resolve() == r1_ckpt.resolve():
+            s_b2_sw = s_b2_a0
+        else:
+            ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
+            sw_sd = ck_sw["model"] if isinstance(ck_sw, dict) and "model" in ck_sw else ck_sw
+            model.load_state_dict(sw_sd, strict=True)
+            s_b2_sw, _ = predict_rel_scores(
+                model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
+                test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
+                device,
+            )
     else:
         s_b2_sw = s_b2_a0
 
@@ -1698,12 +1704,12 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
         (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
         loss_out["ensemble_parallel"] = ens_summary
 
-        b50 = r1_pair["blend_50_50"]
-        fx = r1_pair["fixed_3way"]
-        oc = r1_pair["oracle_3m"]
+        b50 = sweep_pair["blend_50_50"]
+        fx = sweep_pair["fixed_3way"]
+        oc = sweep_pair["oracle_3m"]
         mp = map_pair["oracle_3m"]
         print(
-            f"\n--- [HCR-Rerank/{loss_mode}] {run_key} | "
+            f"\n--- [HCR-Rerank/{loss_mode} | sweep_pair] {run_key} | "
             f"50/50: R1={b50['R1']:.3f}({b50['dR1']:+.2f}) | "
             f"2/4/4: R1={fx['R1']:.3f}({fx['dR1']:+.2f}) R5@R1={fx['R5_at_R1']:.3f}({fx['dR5_at_R1']:+.2f}) | "
             f"oracle{oc['w_r1']}: R1={oc['R1']:.3f}({oc['dR1']:+.2f}) | "

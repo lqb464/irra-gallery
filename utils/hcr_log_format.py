@@ -296,6 +296,7 @@ def format_hcr_log_text(
 def format_global_simplex_log_text(
     records: Sequence[Dict],
     loss_mode: str = "ce_mil",
+    pair_key: str = "sweep_pair",
 ) -> str:
     """Aggregate all 66 simplex points across all `(baseline, dataset)` records in sweep_11x11 style."""
     if not records:
@@ -308,11 +309,15 @@ def format_global_simplex_log_text(
     r1_maps: List[Dict[Tuple[float, float, float], Dict]] = []
     mp_maps: List[Dict[Tuple[float, float, float], Dict]] = []
     ds_indices: Dict[str, List[int]] = {d: [] for d in datasets}
+    used_pair = pair_key
     for idx, rec in enumerate(records):
         ens = rec["losses"][loss_mode]["ensemble_parallel"]
+        eff_pair = pair_key if pair_key in ens else "r1_pair"
+        if eff_pair != pair_key:
+            used_pair = eff_pair
         r1_maps.append({
             (round(float(x["w_base"]), 4), round(float(x["w_old"]), 4), round(float(x["w_b2"]), 4)): x
-            for x in ens["r1_pair"]["simplex_66"]
+            for x in ens[eff_pair]["simplex_66"]
         })
         mp_maps.append({
             (round(float(x["w_base"]), 4), round(float(x["w_old"]), 4), round(float(x["w_b2"]), 4)): x
@@ -366,9 +371,9 @@ def format_global_simplex_log_text(
             f"| datasets={datasets} | backbones={backbones}"
         ),
         "Convention: s_final = w_base * s_base + w_old * s_old + w_b2 * s_b2, sum(w) = 1.00 (66-point simplex, step=0.10)",
-        "Metrics: r1_dR1/pos/r1_dR5 measured on best_R1 pair (`r1_pair`); map_dmAP measured on best_mAP pair (`map_pair`).",
+        f"Metrics: r1_dR1/pos/r1_dR5 measured on {used_pair} (old best_sweep + b2 best_sweep); map_dmAP measured on map_pair.",
         "",
-        "Top-10 Global Fixed Weights by R@1 (r1_pair):",
+        f"Top-10 Global Fixed Weights by R@1 ({used_pair}):",
         format_ascii_table(
             ["rank", *base_headers, *ds_headers],
             [to_cells(it, [f"#{i}"]) for i, it in enumerate(top_r1, start=1)],
