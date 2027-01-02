@@ -795,6 +795,13 @@ def finalize_method_summary(
     return summary
 
 
+def _torch_load_cpu_or_dev(path: Path, map_location):
+    try:
+        return torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location=map_location)
+
+
 def load_external_old_gc(
     args: argparse.Namespace,
     baseline: str,
@@ -805,7 +812,8 @@ def load_external_old_gc(
     alphas: List[float],
     device: torch.device,
     r1_ckpt: Path,
-    map_ckpt: Optional[Path],
+    map_ckpt: Optional[Path] = None,
+    sweep_ckpt: Optional[Path] = None,
 ) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
     run_dir.mkdir(parents=True, exist_ok=True)
     logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.old_gc")
@@ -813,15 +821,23 @@ def load_external_old_gc(
     k = int(test_cache["topk_ids"].shape[1])
     base_m = test_cache["base_metrics"]
 
+    ck_r1 = _torch_load_cpu_or_dev(r1_ckpt, device)
+    cfg = ck_r1.get("config", {}) if isinstance(ck_r1, dict) and isinstance(ck_r1.get("config"), dict) else {}
+    model_k = int(cfg.get("candidate_topk", k))
     model = build_old_gc(
-        embed_dim=embed_dim, k=k,
-        dropout=args.gc_dropout, rank_embed_dropout=args.gc_rank_dropout,
-        label_smoothing=args.label_smoothing, rerank_temperature=args.temperature,
+        embed_dim=embed_dim,
+        k=model_k,
+        dropout=float(cfg.get("dropout", args.gc_dropout)),
+        rank_embed_dropout=float(cfg.get("rank_embed_dropout", args.gc_rank_dropout)),
+        label_smoothing=float(cfg.get("label_smoothing", args.label_smoothing)),
+        rerank_temperature=float(cfg.get("rerank_temperature", args.temperature)),
         rerank_alpha=0.2,
+        use_type_embed=bool(cfg.get("use_type_embed", True)),
+        use_rank_embed=bool(cfg.get("use_rank_embed", True)),
+        use_transformer=bool(cfg.get("use_transformer", True)),
     ).to(device)
     params = count_params(model)
 
-    ck_r1 = torch.load(r1_ckpt, map_location=device, weights_only=False)
     model.load_state_dict(_strip_gc_state_dict(ck_r1), strict=True)
     s_old_a02, ms_q = predict_old_gc_scores(
         model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device, measure_ms=True
@@ -832,7 +848,7 @@ def load_external_old_gc(
     ep_r1 = int(ck_r1.get("epoch", 0)) if isinstance(ck_r1, dict) else 0
 
     if map_ckpt is not None and map_ckpt.is_file():
-        ck_mp = torch.load(map_ckpt, map_location=device, weights_only=False)
+        ck_mp = _torch_load_cpu_or_dev(map_ckpt, device)
         model.load_state_dict(_strip_gc_state_dict(ck_mp), strict=True)
         s_old_map, _ = predict_old_gc_scores(
             model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
@@ -843,6 +859,18 @@ def load_external_old_gc(
         s_old_map = s_old_a02
         sw_mp_rows = sw_r1_rows
         ep_mp = ep_r1
+
+    if sweep_ckpt is None:
+        cand_sw = r1_ckpt.parent / "best_sweep.pth"
+        sweep_ckpt = cand_sw if cand_sw.is_file() else None
+    if sweep_ckpt is not None and sweep_ckpt.is_file():
+        ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
+        model.load_state_dict(_strip_gc_state_dict(ck_sw), strict=True)
+        s_old_sweep, _ = predict_old_gc_scores(
+            model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device
+        )
+    else:
+        s_old_sweep = s_old_a02
 
     best_mp_row = max(sw_mp_rows, key=lambda r: (r["mAP"], r["R1"]))
     sw_r1_best = max(sw_r1_rows, key=lambda r: (r["R1"], r["mAP"]))
@@ -860,12 +888,12 @@ def load_external_old_gc(
         "ms_per_q": ms_q,
         "rerank_a0": {
             "R1": r0["R1"], "R1_ep": ep_r1, "dR1": r0["dR1"],
-            "R5_at_R1": r0["R5"], "dR5_at_R1": r0["dR5"],
+            "R5_at_R1": r0["R5"], "dR5_at_R1": r0["R5"] - base_m[1],
             "mAP": r0["mAP"], "mAP_ep": ep_r1, "dmAP": r0["dmAP"],
         },
         "gal_a02": {
             "R1": r02["R1"], "R1_ep": ep_r1, "dR1": r02["dR1"],
-            "R5_at_R1": r02["R5"], "dR5_at_R1": r02["dR5"],
+            "R5_at_R1": r02["R5"], "dR5_at_R1": r02["R5"] - base_m[1],
             "mAP": r02["mAP"], "mAP_ep": ep_r1, "dmAP": r02["dmAP"],
         },
         "sweep_best": {
@@ -882,7 +910,122 @@ def load_external_old_gc(
         },
     }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary, s_old_a02, s_old_map, s_old_a02, params, ms_q
+    return summary, s_old_a02, s_old_map, s_old_sweep, params, ms_q
+
+
+def load_external_rel_model(
+    method_name: str,
+    loss_mode: str,
+    args: argparse.Namespace,
+    baseline: str,
+    ds_name: str,
+    run_dir: Path,
+    test_cache: Dict,
+    exact_ranker: TopKExactRanker,
+    alphas: List[float],
+    device: torch.device,
+    r1_ckpt: Path,
+    map_ckpt: Optional[Path] = None,
+    sweep_ckpt: Optional[Path] = None,
+) -> Tuple[Dict, torch.Tensor, torch.Tensor, torch.Tensor, int, float]:
+    """Load pretrained EBGR/B2 checkpoint for cross-dataset eval_only inference."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logger = setup_file_logger(run_dir / "train_log.txt", f"{baseline.upper()}.{method_name}.{loss_mode}")
+    sem_dim = int(test_cache["q_main"].shape[1])
+    base_m = test_cache["base_metrics"]
+
+    ck_r1 = _torch_load_cpu_or_dev(r1_ckpt, device)
+    cfg = ck_r1.get("config", {}) if isinstance(ck_r1, dict) and isinstance(ck_r1.get("config"), dict) else {}
+    raw_sd = ck_r1["model"] if isinstance(ck_r1, dict) and "model" in ck_r1 else ck_r1
+    model = RelationalGraphReranker(
+        node_dim=int(cfg.get("node_dim", 12)),
+        edge_dim=int(cfg.get("edge_dim", 4)),
+        d_model=int(cfg.get("d_model", args.d_model)),
+        nhead=int(cfg.get("nhead", args.nhead)),
+        num_layers=int(cfg.get("num_layers", args.num_layers)),
+        dropout=float(cfg.get("dropout", args.dropout)),
+        res_scale=float(cfg.get("res_scale", args.res_scale)),
+        use_hybrid_semantic=bool(cfg.get("use_hybrid_semantic", True)),
+        sem_dim=int(cfg.get("sem_dim", sem_dim)),
+        sem_dropout=float(cfg.get("sem_dropout", args.sem_dropout)),
+    ).to(device)
+    params = count_params(model)
+    model.load_state_dict(raw_sd, strict=True)
+
+    s_b2_a0, ms_q = predict_rel_scores(
+        model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
+        test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
+        device, measure_ms=True,
+    )
+    sw_r1_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_b2_a0, base_m, alphas)
+    r0 = row_for_alpha(sw_r1_rows, 0.0)
+    ep_r1 = int(ck_r1.get("epoch", 0)) if isinstance(ck_r1, dict) else 0
+
+    if map_ckpt is not None and map_ckpt.is_file():
+        ck_mp = _torch_load_cpu_or_dev(map_ckpt, device)
+        mp_sd = ck_mp["model"] if isinstance(ck_mp, dict) and "model" in ck_mp else ck_mp
+        model.load_state_dict(mp_sd, strict=True)
+        s_b2_map, _ = predict_rel_scores(
+            model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
+            test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
+            device,
+        )
+        sw_mp_rows = evaluate_topk_sweep(exact_ranker, test_cache["base_topk"], s_b2_map, base_m, alphas)
+        ep_mp = int(ck_mp.get("epoch", 0)) if isinstance(ck_mp, dict) else 0
+    else:
+        s_b2_map = s_b2_a0
+        sw_mp_rows = sw_r1_rows
+        ep_mp = ep_r1
+
+    if sweep_ckpt is None:
+        cand_sw = r1_ckpt.parent / "best_sweep.pth"
+        sweep_ckpt = cand_sw if cand_sw.is_file() else None
+    if sweep_ckpt is not None and sweep_ckpt.is_file():
+        ck_sw = _torch_load_cpu_or_dev(sweep_ckpt, device)
+        sw_sd = ck_sw["model"] if isinstance(ck_sw, dict) and "model" in ck_sw else ck_sw
+        model.load_state_dict(sw_sd, strict=True)
+        s_b2_sw, _ = predict_rel_scores(
+            model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],
+            test_cache["q_main"], test_cache["g_main"], test_cache["s_main_tk"], test_cache["topk_ids"],
+            device,
+        )
+    else:
+        s_b2_sw = s_b2_a0
+
+    sw_r1_best = max(sw_r1_rows, key=lambda r: (r["R1"], r["mAP"]))
+    best_mp_row = max(sw_mp_rows, key=lambda r: (r["mAP"], r["R1"]))
+    print(
+        f"\n--- [{method_name}/{loss_mode} LOADED] {baseline}/{ds_name} from {r1_ckpt} | "
+        f"a=0.0 R1={r0['R1']:.3f}({r0['dR1']:+.2f}) mAP={best_mp_row['mAP']:.3f}({best_mp_row['dmAP']:+.2f}) ---"
+    )
+    logger.info(f"Loaded external {method_name} r1_ckpt={r1_ckpt} map_ckpt={map_ckpt}\n" + str(make_sweep_table(sw_r1_rows)))
+
+    summary = {
+        "method": method_name,
+        "loss_mode": loss_mode,
+        "loaded_from": str(r1_ckpt),
+        "params": params,
+        "ms_per_q": ms_q,
+        "rerank_a0": {
+            "R1": r0["R1"], "R1_ep": ep_r1, "dR1": r0["dR1"],
+            "R5_at_R1": r0["R5"], "dR5_at_R1": r0["R5"] - base_m[1],
+            "mAP": r0["mAP"], "mAP_ep": ep_r1, "dmAP": r0["dmAP"],
+        },
+        "sweep_best": {
+            "R1": sw_r1_best["R1"], "R1_a": sw_r1_best["alpha"], "dR1": sw_r1_best["dR1"],
+            "R5_at_R1": sw_r1_best["R5"], "dR5_at_R1": sw_r1_best["dR5"],
+            "mAP": best_mp_row["mAP"], "mAP_a": best_mp_row["alpha"], "dmAP": best_mp_row["dmAP"],
+        },
+        "sweep_per_ep": {
+            "R1": sw_r1_best["R1"], "R1_a": sw_r1_best["alpha"], "R1_ep": ep_r1,
+            "dR1": sw_r1_best["dR1"],
+            "R5_at_R1": sw_r1_best["R5"], "dR5_at_R1": sw_r1_best["dR5"],
+            "mAP": best_mp_row["mAP"], "mAP_a": best_mp_row["alpha"], "mAP_ep": ep_mp,
+            "dmAP": best_mp_row["dmAP"],
+        },
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary, s_b2_a0, s_b2_map, s_b2_sw, params, ms_q
 
 
 def train_old_gc_full(
@@ -1267,9 +1410,14 @@ def parse_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> 
     )
     p.add_argument("--embeddings_file", required=True)
     p.add_argument("--output_dir", default="/kaggle/working/exp-hcr-5x3")
+    p.add_argument("--run_name", default="", help="Optional output subdir name (default: {baseline}_{ds_tag}).")
     p.add_argument("--losses", nargs="+", default=["ce_mil"], choices=["ce", "ce_mil"])
     p.add_argument("--skip_existing", action="store_true")
     p.add_argument("--old_gc_ckpt_dir", default="")
+    p.add_argument("--eval_only", action="store_true", help="Skip training and evaluate pretrained --old_gc_ckpt + --b2_ckpt.")
+    p.add_argument("--old_gc_ckpt", default="", help="Pretrained CST checkpoint (.pth) for --eval_only.")
+    p.add_argument("--b2_ckpt", default="", help="Pretrained EBGR checkpoint (.pth) for --eval_only.")
+    p.add_argument("--qb_bank_file", default="", help="Optional .pt bundle providing train query bank for QB-Norm when --embeddings_file is --test_only.")
     p.add_argument("--seed", type=int, default=1)
 
     p.add_argument("--candidate_topk", type=int, default=10)
@@ -1334,30 +1482,40 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    try:
-        bundle = torch.load(args.embeddings_file, map_location="cpu", weights_only=False)
-    except TypeError:
-        bundle = torch.load(args.embeddings_file, map_location="cpu")
+    bundle = _torch_load_cpu_or_dev(Path(args.embeddings_file), "cpu")
 
     baseline = str(bundle.get("baseline", "unknown"))
     ds_name = str(bundle.get("dataset_name", "unknown"))
-    group_dir = Path(args.output_dir) / f"{baseline}_{ds_name}"
+    source_dataset = str(bundle.get("source_dataset", ds_name))
+    ds_tag = ds_name if source_dataset == ds_name else f"{source_dataset}_to_{ds_name}"
+    run_key = args.run_name.strip() if args.run_name.strip() else f"{baseline}_{ds_tag}"
+    group_dir = Path(args.output_dir) / run_key
     summary_path = group_dir / "combo_summary.json"
     if args.skip_existing and _already_done(summary_path, args.losses):
         print(f"[SKIP] {summary_path} already covers HCR-Rerank losses={args.losses}")
         return
 
     aux_weight = float(bundle.get("aux_weight", 0.0))
-    train_split = bundle["train"]
+    train_split = bundle.get("train")
     test_split = bundle["test"]
     has_aux = "query_aux" in test_split and "gallery_aux" in test_split and aux_weight > 0.0
+
+    if not args.eval_only and train_split is None:
+        raise ValueError("Training mode requires a bundle containing a 'train' split (use --eval_only for --test_only bundles).")
+
+    if args.eval_only:
+        if not args.old_gc_ckpt or not Path(args.old_gc_ckpt).is_file():
+            raise FileNotFoundError(f"--eval_only requires valid --old_gc_ckpt, got: {args.old_gc_ckpt!r}")
+        if not args.b2_ckpt or not Path(args.b2_ckpt).is_file():
+            raise FileNotFoundError(f"--eval_only requires valid --b2_ckpt, got: {args.b2_ckpt!r}")
 
     group_dir.mkdir(parents=True, exist_ok=True)
     alphas = build_grid(0.0, 1.0, 0.1)
     k = min(args.candidate_topk, int(test_split["gallery_feats"].shape[0]))
 
+    mode_tag = "EVAL-ONLY" if args.eval_only else "TRAIN+EVAL"
     print("\n====================================================================")
-    print(f"Running HCR-Rerank (CST + EBGR + raw 66-pt sweep) | {baseline} on {ds_name} (losses={args.losses})")
+    print(f"Running HCR-Rerank [{mode_tag}] | {baseline} on {ds_tag} (losses={args.losses})")
     print("====================================================================")
 
     # Prepare TEST cache & exact tail-invariant ranker ONCE (frees 1.58GB base_sim on ICFG-PEDES)
@@ -1385,12 +1543,26 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
 
     print(f"Base: R@1={base_m[0]:.3f} R@5={base_m[1]:.3f} R@10={base_m[2]:.3f} mAP={base_m[3]:.3f} mINP={base_m[4]:.3f}")
 
+    if train_split is not None:
+        qb_q_main = train_split["query_feats"]
+        qb_q_aux = train_split.get("query_aux") if has_aux else None
+    elif args.qb_bank_file:
+        qb_bundle = _torch_load_cpu_or_dev(Path(args.qb_bank_file), "cpu")
+        qb_tr = qb_bundle["train"]
+        qb_q_main = qb_tr["query_feats"]
+        qb_q_aux = qb_tr.get("query_aux") if (has_aux and "query_aux" in qb_tr) else None
+        del qb_bundle
+        print(f"Loaded inductive QB-Norm query bank from {args.qb_bank_file} ({int(qb_q_main.shape[0])} queries)")
+    else:
+        raise ValueError("Test-only bundle has no train split; pass --qb_bank_file for EBGR QB-Norm.")
+
     qbnorm_te = compute_qbnorm_stats(
-        q_bank_main=train_split["query_feats"], g_main=g_m_te, device=device,
-        q_bank_aux=train_split.get("query_aux") if has_aux else None,
+        q_bank_main=qb_q_main, g_main=g_m_te, device=device,
+        q_bank_aux=qb_q_aux,
         g_aux=g_a_te, aux_weight=aux_weight, qb_topk=args.qb_topk,
         exclude_same_pid=False, max_bank=args.max_qb_bank, seed=args.seed,
     )
+    del qb_q_main, qb_q_aux
     graph_te = compute_reciprocal_gallery_graph(
         g_main=g_m_te, device=device, g_aux=g_a_te, aux_weight=aux_weight, k1=args.k_recip,
     )
@@ -1434,26 +1606,50 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
         "base_metrics": base_m,
     }
 
-    ep_caches = build_epoch_caches(train_split, aux_weight, k, args, device)
-
-    ext_r1, ext_map = _resolve_external_old_gc_ckpts(args.old_gc_ckpt_dir, baseline, ds_name)
-    if ext_r1 is not None:
+    if args.eval_only:
+        gc_r1 = Path(args.old_gc_ckpt)
+        gc_map = gc_r1.parent / "best_map.pth"
+        gc_sw = gc_r1.parent / "best_sweep.pth"
         old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = load_external_old_gc(
-            args, baseline, ds_name, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
-            r1_ckpt=ext_r1, map_ckpt=ext_map,
+            args, baseline, ds_tag, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
+            r1_ckpt=gc_r1,
+            map_ckpt=gc_map if gc_map.is_file() else None,
+            sweep_ckpt=gc_sw if gc_sw.is_file() else None,
         )
+        ep_caches = None
     else:
-        old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
-            args, baseline, ds_name, group_dir / "old_gc", train_split, ep_caches, test_cache, exact_ranker, alphas, device
-        )
+        ep_caches = build_epoch_caches(train_split, aux_weight, k, args, device)
+        ext_r1, ext_map = _resolve_external_old_gc_ckpts(args.old_gc_ckpt_dir, baseline, ds_name)
+        if ext_r1 is not None:
+            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = load_external_old_gc(
+                args, baseline, ds_tag, group_dir / "old_gc", test_cache, exact_ranker, alphas, device,
+                r1_ckpt=ext_r1, map_ckpt=ext_map,
+            )
+        else:
+            old_summary, s_old_test_a02, s_old_test_map, s_old_test_sweep, old_params, old_ms = train_old_gc_full(
+                args, baseline, ds_tag, group_dir / "old_gc", train_split, ep_caches, test_cache, exact_ranker, alphas, device
+            )
 
     by_loss: Dict[str, Dict] = {}
     for loss_mode in args.losses:
         loss_out: Dict[str, Dict] = {}
-        b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
-            "b2", loss_mode, args, baseline, ds_name, group_dir / f"b2_{loss_mode}",
-            train_split, ep_caches, test_cache, exact_ranker, alphas, device,
-        )
+        if args.eval_only:
+            b2_r1 = Path(args.b2_ckpt)
+            b2_map = b2_r1.parent / "best_map.pth"
+            b2_sw = b2_r1.parent / "best_sweep.pth"
+            b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = load_external_rel_model(
+                "b2", loss_mode, args, baseline, ds_tag, group_dir / f"b2_{loss_mode}",
+                test_cache, exact_ranker, alphas, device,
+                r1_ckpt=b2_r1,
+                map_ckpt=b2_map if b2_map.is_file() else None,
+                sweep_ckpt=b2_sw if b2_sw.is_file() else None,
+            )
+        else:
+            assert ep_caches is not None and train_split is not None
+            b2_summary, s_b2_test_a0, s_b2_test_map, s_b2_test_sweep, b2_params, b2_ms = train_rel_model(
+                "b2", loss_mode, args, baseline, ds_tag, group_dir / f"b2_{loss_mode}",
+                train_split, ep_caches, test_cache, exact_ranker, alphas, device,
+            )
         loss_out["b2"] = b2_summary
 
         ens_dir = group_dir / f"ensemble_parallel_{loss_mode}"
@@ -1486,7 +1682,7 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
 
         formatted_log = format_hcr_log_text(
             baseline=baseline,
-            ds_name=ds_name,
+            ds_name=ds_tag,
             loss_mode=loss_mode,
             base_m=base_m,
             old_summary=old_summary,
@@ -1496,7 +1692,7 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
         (ens_dir / "train_log.txt").write_text(formatted_log, encoding="utf-8")
         flat_log_dir = Path(args.output_dir) / "formatted_logs"
         flat_log_dir.mkdir(parents=True, exist_ok=True)
-        flat_log_path = flat_log_dir / f"{baseline}_{ds_name}_{loss_mode}_hcr_log.txt"
+        flat_log_path = flat_log_dir / f"{run_key}_{loss_mode}_hcr_log.txt"
         flat_log_path.write_text(formatted_log, encoding="utf-8")
 
         (ens_dir / "summary.json").write_text(json.dumps(ens_summary, indent=2), encoding="utf-8")
@@ -1507,7 +1703,7 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
         oc = r1_pair["oracle_3m"]
         mp = map_pair["oracle_3m"]
         print(
-            f"\n--- [HCR-Rerank/{loss_mode}] {baseline}/{ds_name} | "
+            f"\n--- [HCR-Rerank/{loss_mode}] {run_key} | "
             f"50/50: R1={b50['R1']:.3f}({b50['dR1']:+.2f}) | "
             f"2/4/4: R1={fx['R1']:.3f}({fx['dR1']:+.2f}) R5@R1={fx['R5_at_R1']:.3f}({fx['dR5_at_R1']:+.2f}) | "
             f"oracle{oc['w_r1']}: R1={oc['R1']:.3f}({oc['dR1']:+.2f}) | "
@@ -1521,6 +1717,10 @@ def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> Non
         "architecture": "HCR-Rerank",
         "baseline": baseline,
         "dataset": ds_name,
+        "source_dataset": source_dataset,
+        "ds_tag": ds_tag,
+        "run_key": run_key,
+        "eval_only": bool(args.eval_only),
         "methods": ["old_gc", "b2", "ensemble_parallel"],
         "base": {"R1": base_m[0], "R5": base_m[1], "R10": base_m[2], "mAP": base_m[3], "mINP": base_m[4]},
         "old_gc": old_summary,
