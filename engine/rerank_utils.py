@@ -172,16 +172,21 @@ def build_split_relational_cache(
     g_pids: torch.Tensor,
     aux_weight: float,
     k: int,
-    qbnorm: Dict[str, torch.Tensor],
-    graph: Dict[str, torch.Tensor],
+    qbnorm: Optional[Dict[str, torch.Tensor]],
+    graph: Optional[Dict[str, torch.Tensor]],
     device: torch.device,
     is_train: bool,
     use_qbnorm_candidates: bool = False,
     tau: float = 0.07,
-) -> Dict[str, torch.Tensor]:
+    compute_rel_feats: bool = True,
+    rel_half: bool = False,
+) -> Dict[str, Optional[torch.Tensor] | float]:
     has_aux = q_aux is not None and g_aux is not None and aux_weight > 0.0
     num_q = int(q_main.shape[0])
-    bg_topm = qbnorm["bg_topm_mean"].to(device=device)
+    bg_topm = None
+    if use_qbnorm_candidates:
+        assert qbnorm is not None, "qbnorm stats required when use_qbnorm_candidates=True"
+        bg_topm = qbnorm["bg_topm_mean"].to(device=device)
 
     gm_d = g_main.to(device=device, dtype=torch.float32)
     ga_d = g_aux.to(device=device, dtype=torch.float32) if has_aux else None
@@ -203,7 +208,7 @@ def build_split_relational_cache(
             s_a_all = None
             s_b_all = s_m_all
 
-        sel_scores = (s_b_all - 0.5 * bg_topm.unsqueeze(0)) if use_qbnorm_candidates else s_b_all
+        sel_scores = (s_b_all - 0.5 * bg_topm.unsqueeze(0)) if (use_qbnorm_candidates and bg_topm is not None) else s_b_all
         _, c_ids = sel_scores.topk(k, dim=1, largest=True, sorted=True)
         sb_tk = s_b_all.gather(1, c_ids)
         sm_tk = s_m_all.gather(1, c_ids)
@@ -227,12 +232,13 @@ def build_split_relational_cache(
         else:
             q_abs = torch.arange(start, end)
 
-        cm_tk = gm_d[c_ids]
-        ca_tk = ga_d[c_ids] if (has_aux and ga_d is not None) else None
-        nf, ef = build_relational_features(sb_tk, sm_tk, sa_tk, cm_tk, ca_tk, c_ids, qbnorm, graph, tau=tau)
-
-        nf_list.append(nf.cpu())
-        ef_list.append(ef.cpu())
+        if compute_rel_feats:
+            assert qbnorm is not None and graph is not None, "qbnorm and graph required when compute_rel_feats=True"
+            cm_tk = gm_d[c_ids]
+            ca_tk = ga_d[c_ids] if (has_aux and ga_d is not None) else None
+            nf, ef = build_relational_features(sb_tk, sm_tk, sa_tk, cm_tk, ca_tk, c_ids, qbnorm, graph, tau=tau)
+            nf_list.append(nf.cpu().half() if rel_half else nf.cpu())
+            ef_list.append(ef.cpu().half() if rel_half else ef.cpu())
         sb_list.append(sb_tk.cpu())
         sm_list.append(sm_tk.cpu())
         pos_list.append(pos.float().cpu())
@@ -241,8 +247,8 @@ def build_split_relational_cache(
 
     del gm_d, ga_d
     return {
-        "node_feats": torch.cat(nf_list, dim=0),
-        "edge_feats": torch.cat(ef_list, dim=0),
+        "node_feats": torch.cat(nf_list, dim=0) if compute_rel_feats else None,
+        "edge_feats": torch.cat(ef_list, dim=0) if compute_rel_feats else None,
         "base_topk": torch.cat(sb_list, dim=0),
         "s_main_tk": torch.cat(sm_list, dim=0),
         "pos_mask": torch.cat(pos_list, dim=0),

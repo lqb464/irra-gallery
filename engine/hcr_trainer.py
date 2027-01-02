@@ -26,6 +26,7 @@ import torch.nn as nn
 from model.gallery_context import GalleryContext
 from model.relational_reranker import (
     RelationalGraphReranker,
+    build_relational_features,
     compute_qbnorm_stats,
     compute_reciprocal_gallery_graph,
     compute_relational_loss,
@@ -64,7 +65,7 @@ class TopKExactRanker:
     ) -> None:
         num_q, num_g = int(base_sim.shape[0]), int(base_sim.shape[1])
         k = int(topk_ids.shape[1])
-        assert k >= max_rank, f"TopKExactRanker requires K ({k}) >= max_rank ({max_rank})"
+        assert k >= 1, f"TopKExactRanker requires K ({k}) >= 1"
 
         self.dev = torch.device("cuda") if torch.cuda.is_available() else base_sim.device
         self.max_rank = int(max_rank)
@@ -81,6 +82,11 @@ class TopKExactRanker:
         num_rel = torch.empty(num_q, dtype=torch.float32, device=self.dev)
         ap_tail_num = torch.empty(num_q, dtype=torch.float32, device=self.dev)
         last_pos_tail = torch.empty(num_q, dtype=torch.float32, device=self.dev)
+        m_tail_cmc = (
+            torch.empty((num_q, self.max_rank - k), dtype=torch.float32, device=self.dev)
+            if k < self.max_rank
+            else None
+        )
         cmc_sum = torch.zeros(self.max_rank, dtype=torch.float64, device=self.dev)
         ap_sum = 0.0
         inp_sum = 0.0
@@ -97,6 +103,8 @@ class TopKExactRanker:
 
             idx_c = torch.argsort(sim_c, dim=1, descending=True, stable=True)
             m_f = g_pids_d[idx_c].eq(q_pids_d[start:end].unsqueeze(1)).float()
+            if m_tail_cmc is not None:
+                m_tail_cmc[start:end] = m_f[:, k : self.max_rank]
             nr_c = m_f.sum(dim=1).clamp(min=1.0)
             num_rel[start:end] = nr_c
             tmp_cmc = m_f.cumsum(dim=1)
@@ -119,6 +127,7 @@ class TopKExactRanker:
         self.num_rel = num_rel
         self.ap_tail_num = ap_tail_num
         self.last_pos_tail = last_pos_tail
+        self.m_tail_cmc = m_tail_cmc
         self.base_topk_pos = g_pids_d[topk_ids_d].eq(q_pids_d.unsqueeze(1)).float()
         self.ranks_head = torch.arange(1, k + 1, dtype=torch.float32, device=self.dev).unsqueeze(0)
         self.head_pos_idx = torch.arange(k, dtype=torch.float32, device=self.dev).unsqueeze(0)
@@ -133,7 +142,8 @@ class TopKExactRanker:
         order = torch.argsort(scores.to(device=self.dev, dtype=torch.float32), dim=1, descending=True, stable=True)
         m_head = pos.gather(1, order)
 
-        cmc = m_head[:, : self.max_rank].cumsum(dim=1).clamp(max=1).to(torch.float64).mean(dim=0) * 100.0
+        m_cmc = torch.cat([m_head, self.m_tail_cmc], dim=1) if self.m_tail_cmc is not None else m_head[:, : self.max_rank]
+        cmc = m_cmc.cumsum(dim=1).clamp(max=1).to(torch.float64).mean(dim=0) * 100.0
         ap_head_num = ((m_head.cumsum(dim=1) / self.ranks_head) * m_head).sum(dim=1)
         m_ap = float(((ap_head_num + self.ap_tail_num) / self.num_rel).mean().item() * 100.0)
 
@@ -370,8 +380,10 @@ def predict_old_gc_scores(
     t0 = time.perf_counter()
 
     chunks = []
-    for start in range(0, num_q, batch_size):
-        end = min(start + batch_size, num_q)
+    k = int(topk_ids.shape[1])
+    eff_bs = max(1, min(batch_size, 1_600_000 // max(1, k * k)))
+    for start in range(0, num_q, eff_bs):
+        end = min(start + eff_bs, num_q)
         qm = q_feats[start:end].to(device=device, dtype=torch.float32)
         ids = topk_ids[start:end].to(device=g_feats.device)
         cm = g_feats[ids].to(device=device, dtype=torch.float32)
@@ -407,8 +419,10 @@ def predict_rel_scores(
     t0 = time.perf_counter()
 
     chunks = []
-    for start in range(0, num_q, batch_size):
-        end = min(start + batch_size, num_q)
+    k = int(topk_ids.shape[1])
+    eff_bs = max(1, min(batch_size, 1_600_000 // max(1, k * k)))
+    for start in range(0, num_q, eff_bs):
+        end = min(start + eff_bs, num_q)
         nf_c = node_feats[start:end].to(device=device, dtype=torch.float32)
         ef_c = edge_feats[start:end].to(device=device, dtype=torch.float32)
         sb_c = base_topk[start:end].to(device=device, dtype=torch.float32)
@@ -584,6 +598,8 @@ def build_epoch_caches(
     q_a_tr = train_split.get("query_aux") if has_aux else None
     q_p_tr = train_split["query_pids"].to(torch.int64)
     g_p_tr = train_split["gallery_pids"].to(torch.int64)
+    est_edge_bytes = int(args.num_epoch) * int(q_m_tr.shape[0]) * k * k * 4 * 2
+    lazy_rel = est_edge_bytes > 2_500_000_000
 
     ep_caches: List[Dict] = []
     t_start = time.perf_counter()
@@ -591,39 +607,123 @@ def build_epoch_caches(
         g_m_ep, g_a_ep, v_ids, view_tag = sample_view_gallery(
             g_raw, g_aux_raw, args.train_view_mode, ep, args.max_train_views, args.seed
         )
-        qb_full = compute_qbnorm_stats(
-            q_bank_main=q_m_tr, g_main=g_m_ep, device=device,
-            q_bank_aux=q_a_tr, g_aux=g_a_ep,
-            q_bank_pids=q_p_tr, g_pids=g_p_tr,
-            aux_weight=aux_weight, qb_topk=args.qb_topk,
-            exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
-        )
-        graph_ep = compute_reciprocal_gallery_graph(
-            g_main=g_m_ep, device=device, g_aux=g_a_ep, aux_weight=aux_weight, k1=args.k_recip,
-        )
-        tr_c = build_split_relational_cache(
-            q_m_tr, g_m_ep, q_a_tr, g_a_ep, q_p_tr, g_p_tr,
-            aux_weight, k, qb_full, graph_ep, device,
-            is_train=True, use_qbnorm_candidates=False, tau=args.temperature,
-        )
-        del qb_full, graph_ep
-        ep_caches.append({
-            "epoch": ep,
-            "view_tag": view_tag,
-            "v_ids": v_ids,
-            "node_feats": tr_c["node_feats"].half(),
-            "edge_feats": tr_c["edge_feats"].half(),
-            "base_topk": tr_c["base_topk"],
-            "s_main_tk": tr_c["s_main_tk"],
-            "pos_mask": tr_c["pos_mask"],
-            "topk_ids": tr_c["topk_ids"],
-            "q_abs_ids": tr_c["q_abs_ids"],
-        })
+        if lazy_rel:
+            tr_c = build_split_relational_cache(
+                q_m_tr, g_m_ep, q_a_tr, g_a_ep, q_p_tr, g_p_tr,
+                aux_weight, k, None, None, device,
+                is_train=True, use_qbnorm_candidates=False, tau=args.temperature,
+                compute_rel_feats=False,
+            )
+            ep_caches.append({
+                "epoch": ep,
+                "view_tag": view_tag,
+                "v_ids": v_ids,
+                "aux_weight": aux_weight,
+                "node_feats": None,
+                "edge_feats": None,
+                "base_topk": tr_c["base_topk"],
+                "s_main_tk": tr_c["s_main_tk"],
+                "pos_mask": tr_c["pos_mask"],
+                "topk_ids": tr_c["topk_ids"],
+                "q_abs_ids": tr_c["q_abs_ids"],
+            })
+        else:
+            qb_full = compute_qbnorm_stats(
+                q_bank_main=q_m_tr, g_main=g_m_ep, device=device,
+                q_bank_aux=q_a_tr, g_aux=g_a_ep,
+                q_bank_pids=q_p_tr, g_pids=g_p_tr,
+                aux_weight=aux_weight, qb_topk=args.qb_topk,
+                exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
+            )
+            graph_ep = compute_reciprocal_gallery_graph(
+                g_main=g_m_ep, device=device, g_aux=g_a_ep, aux_weight=aux_weight, k1=args.k_recip,
+            )
+            tr_c = build_split_relational_cache(
+                q_m_tr, g_m_ep, q_a_tr, g_a_ep, q_p_tr, g_p_tr,
+                aux_weight, k, qb_full, graph_ep, device,
+                is_train=True, use_qbnorm_candidates=False, tau=args.temperature,
+                compute_rel_feats=True, rel_half=True,
+            )
+            del qb_full, graph_ep
+            ep_caches.append({
+                "epoch": ep,
+                "view_tag": view_tag,
+                "v_ids": v_ids,
+                "aux_weight": aux_weight,
+                "node_feats": tr_c["node_feats"],
+                "edge_feats": tr_c["edge_feats"],
+                "base_topk": tr_c["base_topk"],
+                "s_main_tk": tr_c["s_main_tk"],
+                "pos_mask": tr_c["pos_mask"],
+                "topk_ids": tr_c["topk_ids"],
+                "q_abs_ids": tr_c["q_abs_ids"],
+            })
         del tr_c
 
     elapsed = time.perf_counter() - t_start
-    print(f"Built {len(ep_caches)} multi-view epoch caches in {elapsed:.1f}s")
+    if lazy_rel:
+        print(f"Built {len(ep_caches)} lightweight epoch caches in {elapsed:.1f}s (lazy_rel=True for K={k} to bound RAM)")
+    else:
+        print(f"Built {len(ep_caches)} multi-view epoch caches in {elapsed:.1f}s")
     return ep_caches
+
+
+@torch.no_grad()
+def _compute_epoch_rel_feats(
+    train_split: Dict[str, torch.Tensor],
+    ep_c: Dict,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """On-demand per-epoch QB-Norm + k-Reciprocal features for large K (avoids 20x K^2 RAM blowup)."""
+    aux_weight = float(ep_c.get("aux_weight", 0.0))
+    has_aux = "query_aux" in train_split and "gallery_aux" in train_split and aux_weight > 0.0
+    g_m_ep = reconstruct_gallery(train_split["gallery_feats"], ep_c["v_ids"])
+    g_a_ep = reconstruct_gallery(train_split["gallery_aux"], ep_c["v_ids"]) if has_aux else None
+    q_m_tr = train_split["query_feats"]
+    q_a_tr = train_split.get("query_aux") if has_aux else None
+    q_p_tr = train_split["query_pids"].to(torch.int64)
+    g_p_tr = train_split["gallery_pids"].to(torch.int64)
+    ep = int(ep_c["epoch"])
+
+    qb_ep = compute_qbnorm_stats(
+        q_bank_main=q_m_tr, g_main=g_m_ep, device=device,
+        q_bank_aux=q_a_tr, g_aux=g_a_ep,
+        q_bank_pids=q_p_tr, g_pids=g_p_tr,
+        aux_weight=aux_weight, qb_topk=args.qb_topk,
+        exclude_same_pid=True, max_bank=args.max_qb_bank, seed=args.seed + ep,
+    )
+    graph_ep = compute_reciprocal_gallery_graph(
+        g_main=g_m_ep, device=device, g_aux=g_a_ep, aux_weight=aux_weight, k1=args.k_recip,
+    )
+    gm_d = g_m_ep.to(device=device, dtype=torch.float32)
+    ga_d = g_a_ep.to(device=device, dtype=torch.float32) if (has_aux and g_a_ep is not None) else None
+
+    topk_ids = ep_c["topk_ids"]
+    q_abs_ids = ep_c["q_abs_ids"]
+    sb_all = ep_c["base_topk"]
+    sm_all = ep_c["s_main_tk"]
+    num_active = int(topk_ids.shape[0])
+    nf_list, ef_list = [], []
+    for start in range(0, num_active, 256):
+        end = min(start + 256, num_active)
+        c_ids = topk_ids[start:end].to(device=device)
+        sb_tk = sb_all[start:end].to(device=device, dtype=torch.float32)
+        sm_tk = sm_all[start:end].to(device=device, dtype=torch.float32)
+        cm_tk = gm_d[c_ids]
+        if has_aux and ga_d is not None and q_a_tr is not None:
+            ca_tk = ga_d[c_ids]
+            qa_c = q_a_tr[q_abs_ids[start:end]].to(device=device, dtype=torch.float32)
+            sa_tk = (qa_c.unsqueeze(1) * ca_tk).sum(dim=-1)
+        else:
+            ca_tk = None
+            sa_tk = None
+        nf, ef = build_relational_features(sb_tk, sm_tk, sa_tk, cm_tk, ca_tk, c_ids, qb_ep, graph_ep, tau=args.temperature)
+        nf_list.append(nf.cpu().half())
+        ef_list.append(ef.cpu().half())
+
+    del gm_d, ga_d, qb_ep, graph_ep
+    return torch.cat(nf_list, dim=0), torch.cat(ef_list, dim=0)
 
 
 def finalize_method_summary(
@@ -874,6 +974,9 @@ def train_old_gc_full(
             acc_sum += float(ret["ctx_acc"].detach().item()) * bs
             cnt += bs
         scheduler.step()
+        if is_lazy:
+            del nf_ep, ef_ep
+            gc.collect()
 
         s_ctx_te, ms_q = predict_old_gc_scores(
             model, test_cache["q_main"], test_cache["g_main"], test_cache["topk_ids"], device, measure_ms=True
@@ -1037,13 +1140,19 @@ def train_rel_model(
         gen = torch.Generator(device="cpu").manual_seed(ep * 10007 + 42)
         perm = torch.randperm(num_active, generator=gen)
 
+        if ep_c["node_feats"] is not None:
+            nf_ep, ef_ep, is_lazy = ep_c["node_feats"], ep_c["edge_feats"], False
+        else:
+            nf_ep, ef_ep = _compute_epoch_rel_feats(train_split, ep_c, args, device)
+            is_lazy = True
+
         model.train()
         loss_sum = acc_sum = delta_abs_sum = cnt = 0.0
         for start in range(0, num_active, args.batch_size):
             idx = perm[start : start + args.batch_size]
             bs = int(idx.numel())
-            nf_b = ep_c["node_feats"][idx].to(device=device, dtype=torch.float32)
-            ef_b = ep_c["edge_feats"][idx].to(device=device, dtype=torch.float32)
+            nf_b = nf_ep[idx].to(device=device, dtype=torch.float32)
+            ef_b = ef_ep[idx].to(device=device, dtype=torch.float32)
             sb_b = ep_c["base_topk"][idx].to(device=device, dtype=torch.float32)
             pm_b = ep_c["pos_mask"][idx].to(device=device, dtype=torch.float32)
             qm_b = q_m_tr[ep_c["q_abs_ids"][idx]].to(device=device, dtype=torch.float32)
@@ -1066,6 +1175,9 @@ def train_rel_model(
             delta_abs_sum += float(delta_s.detach().abs().mean().item()) * bs
             cnt += bs
         scheduler.step()
+        if is_lazy:
+            del nf_ep, ef_ep
+            gc.collect()
 
         s_te, ms_q = predict_rel_scores(
             model, test_cache["node_feats"], test_cache["edge_feats"], test_cache["base_topk"],

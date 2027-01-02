@@ -179,9 +179,10 @@ def extract_pairwise_reciprocal(
 
     jaccard_out = torch.empty((bsz, k, k), dtype=torch.float32, device=c_ids.device)
     mutual_out = torch.empty((bsz, k, k), dtype=torch.float32, device=c_ids.device)
+    eff_chunk = max(1, min(batch_chunk, 32_000 // max(1, k * k)))
 
-    for start in range(0, bsz, batch_chunk):
-        end = min(start + batch_chunk, bsz)
+    for start in range(0, bsz, eff_chunk):
+        end = min(start + eff_chunk, bsz)
         ids_c = c_ids[start:end].to(device=device)
         r_idx = recip_idx_all[ids_c]  # [b, K, k1]
         valid = r_idx >= 0
