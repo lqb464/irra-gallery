@@ -1,7 +1,7 @@
 """Train and evaluate HCR-Rerank (`CST` + `EBGR` + raw 66-point simplex sweep).
 
 Runs exclusively:
-  - Branch 1 (`old_gc` / `CST`): GalleryContext (b+c+d, ~2.37M, lr=4e-5 * 5 = 2e-4)
+  - Branch 1 (`old_gc` / `CST`): GalleryContext (a+b+c, ~2.37M, lr=4e-5 * 5 = 2e-4)
   - Branch 2 (`b2` / `EBGR`)   : HybridRelationalReranker (~594K, ce_mil, sem_lr=4e-5, sem_wd=2e-2)
   - Fusion (`ensemble_parallel`): pure `raw` score fusion sweeping all 66 simplex points
                                   (w_base + w_old + w_b2 = 1.0, step=0.1) on best_R1, best_mAP,
@@ -31,7 +31,7 @@ from model.relational_reranker import (
     compute_relational_loss,
 )
 from solver.lr_scheduler import LRSchedulerWithWarmup
-from train_relational import (
+from engine.rerank_utils import (
     _lr_lambda,
     build_grid,
     build_split_relational_cache,
@@ -1148,8 +1148,11 @@ def train_rel_model(
     return summary, s_best_a0, s_best_map, s_best_sw, own_params, own_ms
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Train and evaluate HCR-Rerank (CST + EBGR + raw 66-pt sweep).")
+def parse_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Train and evaluate HCR-Rerank (CST + EBGR + raw 66-pt sweep).",
+    )
     p.add_argument("--embeddings_file", required=True)
     p.add_argument("--output_dir", default="/kaggle/working/exp-hcr-5x3")
     p.add_argument("--losses", nargs="+", default=["ce_mil"], choices=["ce", "ce_mil"])
@@ -1189,7 +1192,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch_size", type=int, default=256)
     p.add_argument("--train_view_mode", default="per_image", choices=["per_image", "per_epoch", "clean"])
     p.add_argument("--max_train_views", type=int, default=5)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
 def _already_done(summary_path: Path, losses: List[str]) -> bool:
@@ -1213,8 +1216,8 @@ def _already_done(summary_path: Path, losses: List[str]) -> bool:
     return True
 
 
-def main() -> None:
-    args = parse_args()
+def run_hcr(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
+    args = parse_args(argv, prog=prog)
 
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1415,5 +1418,8 @@ def main() -> None:
     print(f"\nSaved unified summary -> {summary_path}")
 
 
+main = run_hcr
+
+
 if __name__ == "__main__":
-    main()
+    run_hcr()

@@ -1,6 +1,6 @@
 """Unified 16-config (2^4) Component Ablation for HCR-Rerank (`a=Type, b=Rank, c=Trans, d=EBGR`).
 
-Reuses `train_b2_combos.py` training/evaluation helpers so there is zero duplicated loop code:
+Reuses `engine/hcr_trainer.py` training/evaluation helpers so there is zero duplicated loop code:
   - Prebuilds the 20-epoch multi-view cache (`ep_caches`) and `TopKExactRanker` ONCE.
   - Trains `(d) EBGR / B2` (`ce_mil`) ONCE.
   - Trains the 8 CST variants (`d = OFF`):
@@ -27,14 +27,14 @@ from typing import Dict, List, Optional, Tuple
 import torch
 
 from model.relational_reranker import compute_qbnorm_stats, compute_reciprocal_gallery_graph
-from train_b2_combos import (
+from engine.hcr_trainer import (
     TopKExactRanker,
     build_epoch_caches,
     evaluate_ensemble_scores,
     train_old_gc_full,
     train_rel_model,
 )
-from train_relational import (
+from engine.rerank_utils import (
     build_grid,
     build_split_relational_cache,
     compute_full_sim,
@@ -231,8 +231,11 @@ def _build_fusion_row(
     }
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Run 16-config (2^4) ablation for HCR-Rerank (a=Type, b=Rank, c=Trans, d=EBGR).")
+def parse_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Run 16-config (2^4) ablation for HCR-Rerank (a=Type, b=Rank, c=Trans, d=EBGR).",
+    )
     p.add_argument("--embeddings_file", required=True)
     p.add_argument("--output_dir", default="/kaggle/working/hcr-ablation-16")
     p.add_argument("--seed", type=int, default=1)
@@ -269,11 +272,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch_size", type=int, default=256)
     p.add_argument("--train_view_mode", default="per_image", choices=["per_image", "per_epoch", "clean"])
     p.add_argument("--max_train_views", type=int, default=5)
-    return p.parse_args()
+    return p.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
+    args = parse_args(argv, prog=prog)
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -412,5 +415,8 @@ def main() -> None:
     print(f"Saved ablation reports under {out_dir}")
 
 
+main = run_ablation
+
+
 if __name__ == "__main__":
-    main()
+    run_ablation()

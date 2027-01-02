@@ -9,7 +9,7 @@ import os
 import os.path as op
 import random
 import time
-from typing import Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -43,9 +43,10 @@ def meter_scalar(value) -> float:
     return float(value)
 
 
-def get_args() -> argparse.Namespace:
+def get_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train Enhanced-Simple reranker on pre-extracted .pt baseline embeddings."
+        prog=prog,
+        description="Train Enhanced-Simple reranker on pre-extracted .pt baseline embeddings.",
     )
     ######################## general settings ########################
     parser.add_argument("--embeddings_file", required=True, help="Path to exported .pt embedding bundle.")
@@ -168,7 +169,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--target_lr", type=float, default=0.0)
     parser.add_argument("--power", type=float, default=0.9)
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def resolve_topk(spec: str | int, gallery_count: int) -> int:
@@ -607,8 +608,8 @@ class EmbeddingEvaluator:
         return rows
 
 
-def main() -> None:
-    args = get_args()
+def run_cst(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> None:
+    args = get_args(argv, prog=prog)
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1012,5 +1013,8 @@ def main() -> None:
         )
 
 
+main = run_cst
+
+
 if __name__ == "__main__":
-    main()
+    run_cst()
