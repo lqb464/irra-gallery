@@ -33,7 +33,6 @@ from model.relational_reranker import (
 from solver.lr_scheduler import LRSchedulerWithWarmup
 from train_relational import (
     _lr_lambda,
-    _place_reranked,
     build_grid,
     build_split_relational_cache,
     compute_full_sim,
@@ -239,7 +238,6 @@ def build_old_gc(
         rank_embed_dropout=rank_embed_dropout,
         feat_noise=0.0,
         label_smoothing=label_smoothing,
-        input_dim=embed_dim,
         use_type_embed=True,
         use_transformer=True,
     )

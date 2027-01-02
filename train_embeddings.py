@@ -68,16 +68,10 @@ def get_args() -> argparse.Namespace:
 
     ######################## multi-branch input ########################
     parser.add_argument(
-        "--branch_mode",
-        default="auto",
-        choices=["auto", "concat_proj", "global_only"],
-        help="How to feed dual-branch baselines (RDE, ITSELF+grab) into GalleryContext.",
-    )
-    parser.add_argument(
         "--aux_weight",
         type=float,
         default=None,
-        help="Optional override for auxiliary branch weight (default: value stored in .pt).",
+        help="Optional override for auxiliary branch weight used in base_similarity (default: value stored in .pt).",
     )
     parser.add_argument(
         "--train_view_mode",
@@ -207,7 +201,7 @@ def build_alpha_grid(alpha_min: float, alpha_max: float, alpha_step: float) -> l
 class EmbeddingReranker(nn.Module):
     """Lightweight wrapper exposing `self.gallery_context` for solver/build.py compatibility."""
 
-    def __init__(self, args: argparse.Namespace, input_dim: int, candidate_topk: int) -> None:
+    def __init__(self, args: argparse.Namespace, candidate_topk: int) -> None:
         super().__init__()
         self.gallery_context = GalleryContext(
             embed_dim=args.embed_dim,
@@ -221,7 +215,6 @@ class EmbeddingReranker(nn.Module):
             rank_embed_dropout=args.rank_embed_dropout,
             feat_noise=args.rerank_feat_noise,
             label_smoothing=args.rerank_label_smoothing,
-            input_dim=input_dim,
             use_type_embed=not args.disable_type_embed,
             use_transformer=(not args.disable_transformer and args.memory_layers > 0),
             alpha_cal_weight=args.alpha_cal_weight,
@@ -249,37 +242,16 @@ class EmbeddingReranker(nn.Module):
 
 def _build_split_inputs(
     split_dict: Dict[str, torch.Tensor],
-    branch_mode: str,
     aux_weight: float,
     device: torch.device,
     compute_full_sim: bool,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, str]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     q_main = split_dict["query_feats"]
     g_main = split_dict["gallery_feats"]
     q_pids = split_dict["query_pids"].to(torch.int64)
     g_pids = split_dict["gallery_pids"].to(torch.int64)
 
     has_aux = "query_aux" in split_dict and "gallery_aux" in split_dict and aux_weight > 0.0
-    if branch_mode == "concat_proj" and not has_aux:
-        raise ValueError("--branch_mode concat_proj requested, but .pt bundle has no auxiliary branch (or aux_weight <= 0).")
-
-    use_concat = has_aux and branch_mode in ("auto", "concat_proj")
-    effective_mode = "concat_proj" if use_concat else "global_only"
-
-    if use_concat:
-        q_aux = split_dict["query_aux"]
-        g_aux = split_dict["gallery_aux"]
-        w1 = math.sqrt(max(0.0, 1.0 - aux_weight))
-        w2 = math.sqrt(max(0.0, aux_weight))
-
-        q_in = torch.cat([w1 * q_main.float(), w2 * q_aux.float()], dim=-1)
-        q_in = F.normalize(q_in, dim=-1).half()
-
-        g_in = torch.cat([w1 * g_main.float(), w2 * g_aux.float()], dim=-1)
-        g_in = F.normalize(g_in, dim=-1).half()
-    else:
-        q_in = q_main
-        g_in = g_main
 
     base_similarity = None
     if compute_full_sim:
@@ -305,7 +277,7 @@ def _build_split_inputs(
                 sim_chunk = (1.0 - aux_weight) * sim_chunk + aux_weight * sim_aux
             base_similarity[start:end] = sim_chunk.to(device=sim_device)
 
-    return q_in, g_in, q_pids, g_pids, base_similarity, effective_mode
+    return q_main, g_main, q_pids, g_pids, base_similarity
 
 
 def _select_train_view_split(
@@ -362,15 +334,14 @@ def _select_train_view_split(
 @torch.no_grad()
 def prepare_train_cache(
     train_split: Dict[str, torch.Tensor],
-    branch_mode: str,
     aux_weight: float,
     candidate_topk: int,
     device: torch.device,
     logger: logging.Logger,
     log_prefix: str = "Pre-extracted",
 ) -> Dict[str, torch.Tensor]:
-    q_in, g_in, q_pids, g_pids, _, effective_mode = _build_split_inputs(
-        train_split, branch_mode, aux_weight, device, compute_full_sim=False
+    q_in, g_in, q_pids, g_pids, _ = _build_split_inputs(
+        train_split, aux_weight, device, compute_full_sim=False
     )
 
     q_main = train_split["query_feats"]
@@ -437,7 +408,7 @@ def prepare_train_cache(
     rk = 100.0 * rk_hits / max(1, num_queries)
     msg = (
         f"{log_prefix} {num_imgs} train images, {active_q.shape[0]}/{num_queries} active queries "
-        f"(K={k}, mode={effective_mode}, feat_dim={g_in.shape[1]}) | train base R@1={r1:.2f}%"
+        f"(K={k}, feat_dim={g_in.shape[1]}) | train base R@1={r1:.2f}%"
     )
     if k >= 5:
         r5 = 100.0 * r5_hits / max(1, num_queries)
@@ -462,7 +433,6 @@ class EmbeddingEvaluator:
     def __init__(
         self,
         test_split: Dict[str, torch.Tensor],
-        branch_mode: str,
         aux_weight: float,
         device: torch.device,
         eval_topk: int | None = None,
@@ -472,8 +442,8 @@ class EmbeddingEvaluator:
         self.device = device
         self.eval_topk = eval_topk
         self.last_rerank_ms_per_q = 0.0
-        q_in, g_in, q_pids, g_pids, base_sim, _ = _build_split_inputs(
-            test_split, branch_mode, aux_weight, device, compute_full_sim=True
+        q_in, g_in, q_pids, g_pids, base_sim = _build_split_inputs(
+            test_split, aux_weight, device, compute_full_sim=True
         )
         # Keep test feature tensors in fp16 on GPU if compact enough, else CPU
         keep_feats_gpu = device.type == "cuda" and (g_in.numel() + q_in.numel() <= 60_000_000)
@@ -715,10 +685,6 @@ def main() -> None:
             (k[7:] if k.startswith("module.") else k): v for k, v in raw_sd.items()
         }
 
-        eval_branch_mode = args.branch_mode
-        if "gallery_context.in_proj.weight" not in state_dict and eval_branch_mode == "auto":
-            eval_branch_mode = "global_only"
-
         if "gallery_context.rank_embed.weight" in state_dict:
             model_topk = int(state_dict["gallery_context.rank_embed.weight"].shape[0]) - 1
         else:
@@ -732,7 +698,6 @@ def main() -> None:
 
         evaluator = EmbeddingEvaluator(
             bundle["test"],
-            eval_branch_mode,
             aux_weight,
             device,
             eval_topk=eval_topk,
@@ -750,8 +715,7 @@ def main() -> None:
         elif "gallery_context.rerank_alpha_logit" in state_dict:
             ckpt_args.rerank_alpha = "scalar"
 
-        input_dim = int(evaluator.g_feats.shape[1])
-        model = EmbeddingReranker(ckpt_args, input_dim=input_dim, candidate_topk=model_topk).to(device)
+        model = EmbeddingReranker(ckpt_args, candidate_topk=model_topk).to(device)
         model.load_state_dict(state_dict, strict=True)
         train_logger.info(
             f"Alpha sweep eval-only loaded {args.ckpt} | baseline={baseline} dataset={ds_tag} "
@@ -795,7 +759,6 @@ def main() -> None:
 
     train_cache = prepare_train_cache(
         initial_split,
-        args.branch_mode,
         aux_weight,
         train_topk,
         device,
@@ -811,21 +774,14 @@ def main() -> None:
         )
     evaluator = EmbeddingEvaluator(
         bundle["test"],
-        args.branch_mode,
         aux_weight,
         device,
         eval_topk=eval_topk,
         logger_name=eval_logger_name,
     )
 
-    input_dim = int(train_cache["gallery_feats"].shape[1])
-    model = EmbeddingReranker(args, input_dim=input_dim, candidate_topk=train_topk).to(device)
+    model = EmbeddingReranker(args, candidate_topk=train_topk).to(device)
     total_params = sum(p.numel() for p in model.gallery_context.parameters() if p.requires_grad)
-    in_proj_params = (
-        sum(p.numel() for p in model.gallery_context.in_proj.parameters())
-        if model.gallery_context.in_proj is not None
-        else 0
-    )
     active_parts = []
     if args.rerank_feat_noise > 0.0:
         active_parts.append("a")
@@ -838,8 +794,7 @@ def main() -> None:
     comp_tag = "+".join(active_parts) if active_parts else "none"
 
     train_logger.info(
-        f"GalleryContext params={total_params:,} (in_proj={in_proj_params:,}, "
-        f"input_dim={input_dim}, embed_dim={args.embed_dim}, components={comp_tag}, "
+        f"GalleryContext params={total_params:,} (embed_dim={args.embed_dim}, components={comp_tag}, "
         f"train_K={train_topk}, eval_K={eval_topk}, views={view_info}, grad_accum={args.grad_accum_steps}) | "
         f"baseline={baseline} dataset={ds_tag} aux_weight={aux_weight:.2f}"
     )
@@ -892,7 +847,6 @@ def main() -> None:
             )
             train_cache = prepare_train_cache(
                 ep_split,
-                args.branch_mode,
                 aux_weight,
                 train_topk,
                 device,

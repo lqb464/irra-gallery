@@ -11,12 +11,12 @@
   - **(b) Modality Type Embedding**: phân biệt token Text (`0`) và Image (`1`).
   - **(c) Rank Embedding**: mã hóa thứ hạng ban đầu $1 \dots K$ kết hợp *whole-sequence rank dropout* ($p = 0.5$) để tránh học vẹt theo hạng top-1.
   - **(d) Transformer Encoder**: 1 lớp Pre-LN Transformer ($d = 512$, 8 heads, FFN $1024$, GELU, dropout $0.3$) + lớp chiếu `out_proj` khởi tạo gần đơn vị (`eye`).
-  - **Tổng tham số**: **`2,374,144` (~2.37M)** khi `K=10, branch_mode=global_only`.
+  - **Tổng tham số**: **`2,374,144` (~2.37M)** khi `K=10` (đưa trực tiếp vector global `512-d` qua Transformer).
 - **Cấu hình huấn luyện Plug-and-Play (`train_embeddings.py`)**:
   - Backbone đóng băng hoàn toàn; chỉ train `GalleryContext` trên các file `.pt` đã xuất (fp16 L2-normalized).
   - `batch_size = 256`, `num_epoch = 20`, `warmup_epochs = 2`, `AdamW`, `lr = 4e-5` (`lr_factor = 5`), `weight_decay = 1e-3`, `rerank_temperature = 0.07`, `label_smoothing = 0.05`.
   - Độ dài ngữ cảnh chuẩn: `K = 10`, hệ số trộn mặc định lúc chọn `best.pth`: `α = 0.2` theo công thức $s_{\text{final}} = \alpha \cdot s_{\text{base}} + (1 - \alpha) \cdot s_{\text{ctx}}$, kèm **Alpha Sweep** $\alpha \in [0.0, 1.0]$ bước `0.1`.
-  - **Dual-branch (`RDE`, `ITSELF`)**: dùng `branch_mode = global_only` để giữ đúng `2.37M` tham số đồng nhất trên cả 5 baseline, trong khi điểm `base_similarity` vẫn tính đầy đủ từ 2 nhánh chính thức (`BGE + TSE` cho `RDE`, `global + grab` cho `ITSELF`).
+  - **Dual-branch (`RDE`, `ITSELF`)**: luôn đưa trực tiếp vector global `512-d` vào `GalleryContext` để giữ đúng `2.37M` tham số đồng nhất trên cả 5 baseline, trong khi điểm `base_similarity` vẫn tính đầy đủ từ 2 nhánh chính thức (`BGE + TSE` cho `RDE`, `global + grab` cho `ITSELF`).
 
 ---
 
@@ -34,7 +34,7 @@
 
 ---
 
-## 3. Phần 0 (`00-output`): Xuất Embedding `.pt`, LR Sweep & Chọn `branch_mode`
+## 3. Phần 0 (`00-output`): Xuất Embedding `.pt` & LR Sweep
 
 ### 3.1. Kho embedding `.pt` đã xuất (15/15 file)
 
@@ -46,19 +46,17 @@
 | `rde` | Kaggle `tbps-rde-checkpoints` | `BGE 512-d` + `TSE 1024-d` (`aux=0.5`) | 180.2 MB | 343.1 MB | 335.9 MB |
 | `itself` | HuggingFace `GenAI4ELab/itself-*` | `global 512-d` + `grab 4096-d` | 539.7 MB | 1,027.7 MB | 1,005.8 MB |
 
-### 3.2. Kết quả LR Sweep (`IRRA + RSTPReid`) & Branch Mode (`RDE + RSTPReid`)
+### 3.2. Kết quả LR Sweep (`IRRA + RSTPReid`)
 
 | Run | Base R@1 | Base mAP | Params | Gal Best R@1 (ep) | ΔR@1 | Gal Best mAP (ep) | ΔmAP | Sweep Best R@1 (`α`) | Sweep Best mAP (`α`) | `ms/q` |
 |---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|
 | `p0_irra_lr_2e-5` | 60.300 | 47.180 | 2,374,144 | 62.600 (4) | +2.300 | 48.737 (20) | +1.557 | 62.900 (`0.00`) | 48.123 (`0.40`) | 0.020 |
 | **`p0_irra_lr_4e-5`** | **60.300** | **47.180** | **2,374,144** | **62.800 (4)** | **+2.500** | **49.707 (16)** | **+2.527** | **62.800 (`0.00`)** | **48.247 (`0.20`)** | **0.019** |
 | `p0_irra_lr_6e-5` | 60.300 | 47.180 | 2,374,144 | 62.500 (3) | +2.200 | 49.945 (13) | +2.765 | 62.500 (`0.20`) | 48.202 (`0.20`) | 0.019 |
-| `p0_rde_concat_proj` | 65.200 | 50.887 | 3,161,088 | 64.250 (1) | -0.950 | 53.307 (18) | +2.420 | 65.200 (`1.00`) | 50.978 (`0.80`) | 0.026 |
-| **`p0_rde_global_only`** | **65.200** | **50.887** | **2,374,144** | **64.800 (13)** | **-0.400** | **53.197 (20)** | **+2.310** | **65.200 (`1.00`)** | **53.129 (`0.20`)** | **0.020** |
 
 **Nhận xét**:
 - **`lr = 4e-5`** đạt cân bằng tốt nhất: đỉnh `Gal Best R@1` cao nhất (`62.800%`, `+2.500%`) và `mAP` cao (`49.707%`).
-- **`branch_mode = global_only`** vượt trội so với `concat_proj` về độ ổn định: `concat_proj` trên RDE (`1536 → 512`, `3.16M` params) bị overfit sớm khiến `best.pth` dừng ngay **epoch 1** (`mAP` chỉ `50.978%`), trong khi `global_only` hội tụ ổn định đến **epoch 13**, giữ `Sweep mAP` đạt **`53.129% (+2.242%)`**, bảo toàn cấu trúc `2.37M` tham số đồng nhất và tránh phình tham số `4608 → 512` trên `ITSELF`.
+- Toàn bộ 5 baseline (gồm cả dual-branch `RDE`, `ITSELF`) đều chỉ đưa trực tiếp vector global `512-d` qua Transformer (`2.37M` params đồng nhất), trong khi `base_similarity` vẫn giữ nguyên công thức 2 nhánh chính thức của từng baseline.
 
 ---
 

@@ -132,30 +132,6 @@ for LR in 2e-5 4e-5 6e-5; do
 done
 ```
 
-Kiểm chứng nhanh cách ghép đa nhánh trên `RDE` (`concat_proj` 1536→512 vs `global_only` 512) ở `BEST_LR` vừa tìm được:
-```bash
-%%bash
-EMB_DIR="/kaggle/working/embeddings"
-OUT_DIR="/kaggle/working/es-phase0-lr-sweep"
-BEST_LR="4e-5"
-
-for MODE in concat_proj global_only; do
-  python train_embeddings.py \
-    --name "p0_rde_${MODE}" \
-    --embeddings_file "$EMB_DIR/rde_rstpreid.pt" \
-    --output_dir "$OUT_DIR" \
-    --branch_mode "$MODE" \
-    --batch_size 256 --num_epoch 20 --warmup_epochs 2 \
-    --optimizer AdamW --lr "$BEST_LR" --lr_factor 5 --weight_decay 1e-3 \
-    --candidate_topk 10 --memory_layers 1 \
-    --rerank_alpha 0.2 --rerank_temperature 0.07 \
-    --rerank_dropout 0.3 --rank_embed_dropout 0.5 \
-    --rerank_feat_noise 0.01 --rerank_label_smoothing 0.05 \
-    --alpha_sweep --alpha_min 0.0 --alpha_max 1.0 --alpha_step 0.1 \
-    --alpha_sweep_each_epoch
-done
-```
-
 ---
 
 ## Phần 1: Component Ablation Study — 16 Cấu hình ($2^4$)
@@ -390,7 +366,6 @@ OUT_DIR="/kaggle/working/es-multi-baseline-final"
 BEST_LR="4e-5"
 BEST_K="10"
 BEST_ALPHA="0.2"
-BEST_BRANCH_MODE="auto"
 
 for BASELINE in irra clip rde dm_adapter itself; do
   for DS in rstpreid cuhkpedes icfgpedes; do
@@ -408,7 +383,6 @@ for BASELINE in irra clip rde dm_adapter itself; do
       --name "es_${BASELINE}_${DS}_bs256_ep20" \
       --embeddings_file "$EMB_PATH" \
       --output_dir "$OUT_DIR" \
-      --branch_mode "$BEST_BRANCH_MODE" \
       --batch_size 256 --num_epoch 20 --warmup_epochs 2 \
       --optimizer AdamW --lr "$BEST_LR" --lr_factor 5 --weight_decay 1e-3 \
       --candidate_topk "$BEST_K" --memory_layers 1 \

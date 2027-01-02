@@ -40,7 +40,6 @@ class GalleryContext(nn.Module):
         rank_embed_dropout: float = 0.5,
         feat_noise: float = 0.01,
         label_smoothing: float = 0.0,
-        input_dim: int | None = None,
         use_type_embed: bool = True,
         use_transformer: bool = True,
         alpha_cal_weight: float = 0.1,
@@ -64,9 +63,6 @@ class GalleryContext(nn.Module):
             raise ValueError("alpha_cal_weight must be non-negative")
 
         self.embed_dim = embed_dim
-        self.input_dim = embed_dim if input_dim is None else int(input_dim)
-        if self.input_dim < 1:
-            raise ValueError("input_dim must be positive")
 
         self.use_type_embed = bool(use_type_embed)
         self.use_rank_embed = bool(use_rank_embed)
@@ -79,19 +75,6 @@ class GalleryContext(nn.Module):
         self.feat_noise = feat_noise
         self.label_smoothing = label_smoothing
         self.alpha_cal_weight = float(alpha_cal_weight)
-
-        if self.input_dim != self.embed_dim:
-            self.in_proj = nn.Linear(self.input_dim, self.embed_dim)
-            nn.init.zeros_(self.in_proj.bias)
-            if self.input_dim > self.embed_dim:
-                nn.init.normal_(self.in_proj.weight, std=0.01)
-                self.in_proj.weight.data[:, : self.embed_dim].copy_(
-                    torch.eye(self.embed_dim)
-                )
-            else:
-                nn.init.xavier_uniform_(self.in_proj.weight)
-        else:
-            self.in_proj = None
 
         alpha_spec = rerank_alpha.strip().lower() if isinstance(rerank_alpha, str) else None
         if alpha_spec in ("train", "adaptive"):
@@ -290,10 +273,6 @@ class GalleryContext(nn.Module):
             c_norm = self._normalize(
                 c_norm + torch.randn_like(c_norm) * self.feat_noise
             ).to(dtype=dtype)
-
-        if self.in_proj is not None:
-            q_norm = self._normalize(self.in_proj(q_norm)).to(dtype=dtype)
-            c_norm = self._normalize(self.in_proj(c_norm)).to(dtype=dtype)
 
         seq = torch.cat([q_norm.unsqueeze(1), c_norm], dim=1)  # [B, 1+K, D]
         batch_size, seq_len, _ = seq.shape

@@ -1,4 +1,4 @@
-"""Trainer & training-free diagnostic for RelationalGraphReranker (QB-Norm + k-Reciprocal Graph)."""
+"""Trainer & shared utilities for RelationalGraphReranker (QB-Norm + k-Reciprocal Graph)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from model.relational_reranker import (
     compute_reciprocal_gallery_graph,
     compute_relational_loss,
 )
-from utils.metrics import rank as reference_rank
+from utils.metrics import rank as reference_rank  # noqa: F401
 
 
 def set_seed(seed: int = 1) -> None:
@@ -124,30 +124,6 @@ def compute_full_sim(
         out[start:end] = s.to(device=sim_dev)
     del gm_d, ga_d
     return out
-
-
-@torch.no_grad()
-def compute_reciprocal_qe_topk(
-    base_sim: torch.Tensor,
-    topk_ids: torch.Tensor,
-    graph: Dict[str, torch.Tensor],
-    chunk_size: int = 512,
-) -> torch.Tensor:
-    """Compute reciprocal-neighbor query-expansion score for each [N_q, K] candidate."""
-    num_q, k = topk_ids.shape
-    g_dev = graph["nn_idx"].device
-    k1 = int(graph["nn_idx"].shape[1])
-    qe_out = torch.empty((num_q, k), dtype=torch.float32, device=base_sim.device)
-
-    for start in range(0, num_q, chunk_size):
-        end = min(start + chunk_size, num_q)
-        ids_c = topk_ids[start:end].to(device=g_dev)
-        nbrs = graph["nn_idx"][ids_c]  # [b, K, k1]
-        w_r = graph["w_recip_norm"][ids_c]  # [b, K, k1]
-        sim_c = base_sim[start:end].to(device=g_dev, dtype=torch.float32)
-        nbr_scores = torch.gather(sim_c, 1, nbrs.view(end - start, -1)).view(end - start, k, k1)
-        qe_out[start:end] = (nbr_scores * w_r).sum(dim=-1).to(device=base_sim.device)
-    return qe_out
 
 
 def setup_file_logger(log_path: Path, name: str) -> logging.Logger:
@@ -265,169 +241,6 @@ def _select_train_view(
 
 
 @torch.no_grad()
-def run_stage_a_diagnostic(
-    args: argparse.Namespace,
-    bundle: Dict,
-    device: torch.device,
-) -> Dict:
-    """Training-free ceiling probe: QB-Norm + k-Reciprocal Graph QE."""
-    baseline = str(bundle.get("baseline", "unknown"))
-    ds_name = str(bundle.get("dataset_name", "unknown"))
-    aux_weight = float(bundle.get("aux_weight", 0.0))
-    train_split = bundle["train"]
-    test_split = bundle["test"]
-    has_aux = "query_aux" in test_split and "gallery_aux" in test_split and aux_weight > 0.0
-
-    run_dir = Path(args.output_dir) / f"{baseline}_{ds_name}" / "stageA_diag"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    logger = setup_file_logger(run_dir / "diag_log.txt", f"{baseline.upper()}.diag")
-
-    q_m = test_split["query_feats"]
-    g_m = test_split["gallery_feats"]
-    q_a = test_split.get("query_aux") if has_aux else None
-    g_a = test_split.get("gallery_aux") if has_aux else None
-    q_pids = test_split["query_pids"].to(torch.int64)
-    g_pids = test_split["gallery_pids"].to(torch.int64)
-
-    base_sim = compute_full_sim(q_m, g_m, q_a, g_a, aux_weight, device)
-    base_m = rank_fast(base_sim, q_pids, g_pids, max_rank=10)
-
-    # Verify rank_fast vs reference utils.metrics.rank (subset check if huge)
-    if base_sim.shape[0] * base_sim.shape[1] <= 30_000_000:
-        ref_cmc, ref_map, ref_inp, _ = reference_rank(
-            base_sim.detach().cpu(), q_pids, g_pids, max_rank=10, get_mAP=True
-        )
-        max_diff = max(
-            abs(base_m[0] - float(ref_cmc[0].item())),
-            abs(base_m[1] - float(ref_cmc[4].item())),
-            abs(base_m[2] - float(ref_cmc[9].item())),
-            abs(base_m[3] - float(ref_map.item())),
-            abs(base_m[4] - float(ref_inp.item())),
-        )
-        assert max_diff < 1e-3, f"rank_fast mismatch: {max_diff}"
-
-    # Inductive QB-Norm bank (STRICTLY train queries -> zero test leakage)
-    q_bank_m = train_split["query_feats"]
-    q_bank_a = train_split.get("query_aux") if has_aux else None
-    qb_stats = compute_qbnorm_stats(
-        q_bank_main=q_bank_m,
-        g_main=g_m,
-        device=device,
-        q_bank_aux=q_bank_a,
-        g_aux=g_a,
-        aux_weight=aux_weight,
-        qb_topk=args.qb_topk,
-        exclude_same_pid=False,
-        max_bank=args.max_qb_bank,
-        seed=args.seed,
-    )
-    bg_topm = qb_stats["bg_topm_mean"].to(device=base_sim.device)
-
-    graph = compute_reciprocal_gallery_graph(
-        g_main=g_m,
-        device=device,
-        g_aux=g_a,
-        aux_weight=aux_weight,
-        k1=args.k_recip,
-    )
-
-    k = min(args.candidate_topk, int(g_m.shape[0]))
-    vals, ids = base_sim.topk(k + 1, dim=1, largest=True, sorted=True)
-    topk_ids = ids[:, :k]
-    base_topk = vals[:, :k].float()
-    outside_max = vals[:, k : k + 1].float()
-    bg_topk = bg_topm[topk_ids.to(device=bg_topm.device)].to(device=base_sim.device)
-
-    qe_topk_base = compute_reciprocal_qe_topk(base_sim, topk_ids, graph)
-
-    rows: List[Dict] = []
-
-    def add_row(family: str, tag: str, metrics: Tuple[float, float, float, float, float]) -> None:
-        rows.append({
-            "family": family,
-            "tag": tag,
-            "R1": metrics[0], "R5": metrics[1], "R10": metrics[2],
-            "mAP": metrics[3], "mINP": metrics[4],
-            "dR1": metrics[0] - base_m[0],
-            "dR5": metrics[1] - base_m[1],
-            "dR10": metrics[2] - base_m[2],
-            "dmAP": metrics[3] - base_m[3],
-        })
-
-    add_row("base", "Base (official)", base_m)
-
-    # 1. QB-Norm Top-K only
-    for lam in (0.3, 0.5, 0.7, 1.0):
-        adj = base_topk - lam * bg_topk
-        sim_buf = base_sim.clone()
-        sim_buf.scatter_(1, topk_ids, _place_reranked(adj, outside_max))
-        add_row("qbnorm_topk", f"QB-TopK lam={lam:.1f}", rank_fast(sim_buf, q_pids, g_pids))
-        del sim_buf
-
-    # 2. QB-Norm Full Gallery (can rescue ranks #11..#30!)
-    qb_sims: Dict[float, torch.Tensor] = {}
-    for lam in (0.3, 0.5, 0.7, 1.0):
-        sim_qb = base_sim - lam * bg_topm.unsqueeze(0)
-        add_row("qbnorm_full", f"QB-Full lam={lam:.1f}", rank_fast(sim_qb, q_pids, g_pids))
-        if lam in (0.3, 0.5, 0.7):
-            qb_sims[lam] = sim_qb
-        else:
-            del sim_qb
-
-    # 3. Reciprocal-Graph QE (Top-K only)
-    for beta in (0.1, 0.2, 0.3, 0.5):
-        adj = (1.0 - beta) * base_topk + beta * qe_topk_base
-        sim_buf = base_sim.clone()
-        sim_buf.scatter_(1, topk_ids, _place_reranked(adj, outside_max))
-        add_row("recip_qe", f"Recip-QE beta={beta:.1f}", rank_fast(sim_buf, q_pids, g_pids))
-        del sim_buf
-
-    # 4. QB-Norm (Full) + Reciprocal-Graph QE
-    for lam, sim_qb in qb_sims.items():
-        qvals, qids = sim_qb.topk(k + 1, dim=1, largest=True, sorted=True)
-        q_tk_ids = qids[:, :k]
-        q_tk_base = qvals[:, :k].float()
-        q_out = qvals[:, k : k + 1].float()
-        qe_qb = compute_reciprocal_qe_topk(sim_qb, q_tk_ids, graph)
-        for beta in (0.1, 0.2, 0.3, 0.5):
-            adj = (1.0 - beta) * q_tk_base + beta * qe_qb
-            sim_buf = sim_qb.clone()
-            sim_buf.scatter_(1, q_tk_ids, _place_reranked(adj, q_out))
-            add_row("qb_plus_recip", f"QB({lam:.1f})+Recip({beta:.1f})", rank_fast(sim_buf, q_pids, g_pids))
-            del sim_buf
-    qb_sims.clear()
-
-    table = PrettyTable(["Method", "R1", "dR1", "R5", "dR5", "R10", "dR10", "mAP", "dmAP", "mINP"])
-    for r in rows:
-        table.add_row([r["tag"], r["R1"], r["dR1"], r["R5"], r["dR5"], r["R10"], r["dR10"], r["mAP"], r["dmAP"], r["mINP"]])
-    for col in ("R1", "R5", "R10", "mAP", "mINP"):
-        table.custom_format[col] = lambda f, v: f"{v:.3f}"
-    for col in ("dR1", "dR5", "dR10", "dmAP"):
-        table.custom_format[col] = lambda f, v: f"{v:+.3f}"
-
-    print(f"\n================ Stage A Diagnostic: {baseline} on {ds_name} (K={k}, k1={args.k_recip}, qb_m={args.qb_topk}) ================")
-    print(table)
-    logger.info(f"Stage A Diagnostic ({baseline} on {ds_name}):\n" + str(table))
-
-    def best_of(fam: str) -> Dict:
-        sub = [r for r in rows if r["family"] == fam]
-        return max(sub, key=lambda r: (r["R1"], r["mAP"]))
-
-    summary = {
-        "baseline": baseline,
-        "dataset": ds_name,
-        "base": best_of("base"),
-        "best_qbnorm_topk": best_of("qbnorm_topk"),
-        "best_qbnorm_full": best_of("qbnorm_full"),
-        "best_recip_qe": best_of("recip_qe"),
-        "best_qb_plus_recip": best_of("qb_plus_recip"),
-        "all_rows": rows,
-    }
-    (run_dir / "diag_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
-
-
-@torch.no_grad()
 def evaluate_relational(
     model: RelationalGraphReranker,
     test_cache: Dict,
@@ -453,7 +266,7 @@ def evaluate_relational(
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
-    need_sem = model.use_hybrid_semantic or model.use_ctx_query
+    need_sem = model.use_hybrid_semantic
     rerank_chunks = []
     for start in range(0, num_q, 256):
         end = min(start + 256, num_q)
@@ -588,12 +401,11 @@ def build_split_relational_cache(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="RelationalGraphReranker trainer & Stage-A diagnostic.")
+    p = argparse.ArgumentParser(description="RelationalGraphReranker trainer.")
     p.add_argument("--embeddings_file", required=True)
     p.add_argument("--output_dir", default="/kaggle/working/exp-relational")
     p.add_argument("--name", default="rel_exp")
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--diag_only", action="store_true", help="Run Stage A training-free diagnostic only.")
 
     p.add_argument("--mode", default="hybrid", choices=["relational", "hybrid"])
     p.add_argument("--loss_mode", default="ce", choices=["ce", "ce_mil"])
@@ -617,9 +429,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sem_lr", type=float, default=4e-5)
     p.add_argument("--sem_weight_decay", type=float, default=2e-2)
     p.add_argument("--sem_dropout", type=float, default=0.3)
-    p.add_argument("--use_ctx_query", action="store_true", help="Enable bottleneck contextual query refinement branch.")
-    p.add_argument("--ctx_dim", type=int, default=64)
-    p.add_argument("--ctx_lr", type=float, default=2e-4)
     p.add_argument("--num_epoch", type=int, default=20)
     p.add_argument("--warmup_epochs", type=int, default=2)
     p.add_argument("--batch_size", type=int, default=256)
@@ -645,10 +454,6 @@ def main() -> None:
         bundle = torch.load(args.embeddings_file, map_location="cpu", weights_only=False)
     except TypeError:
         bundle = torch.load(args.embeddings_file, map_location="cpu")
-
-    if args.diag_only:
-        run_stage_a_diagnostic(args, bundle, device)
-        return
 
     baseline = str(bundle.get("baseline", "unknown"))
     ds_name = str(bundle.get("dataset_name", "unknown"))
@@ -738,24 +543,18 @@ def main() -> None:
         use_hybrid_semantic=(args.mode == "hybrid"),
         sem_dim=sem_dim,
         sem_dropout=args.sem_dropout,
-        use_ctx_query=args.use_ctx_query,
-        ctx_dim=args.ctx_dim,
     ).to(device)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    rel_params, sem_params, ctx_params = [], [], []
+    rel_params, sem_params = [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if pname.startswith(("sem_q_proj.", "sem_c_proj.", "ctx_in_proj.", "ctx_out_proj.")):
+        if pname.startswith(("sem_q_proj.", "sem_c_proj.")):
             sem_params.append(param)
-        elif pname.startswith(("ctx_type_embed.", "ctx_rank_embed.", "ctx_in_norm.", "ctx_encoder.")):
-            ctx_params.append(param)
         else:
             rel_params.append(param)
     param_groups = [{"params": rel_params, "lr": args.lr, "weight_decay": args.weight_decay}]
-    if ctx_params:
-        param_groups.append({"params": ctx_params, "lr": args.ctx_lr, "weight_decay": args.weight_decay})
     if sem_params:
         param_groups.append({"params": sem_params, "lr": args.sem_lr, "weight_decay": args.sem_weight_decay})
     optimizer = torch.optim.AdamW(param_groups)
@@ -849,7 +648,7 @@ def main() -> None:
                 pm_b = tr_cache["pos_mask"][idx].to(device=device)
 
                 optimizer.zero_grad()
-                if model.use_hybrid_semantic or model.use_ctx_query:
+                if model.use_hybrid_semantic:
                     q_abs = tr_cache["q_abs_ids"][idx]
                     c_ids = tr_cache["topk_ids"][idx]
                     qm_b = q_m_tr[q_abs].to(device=device, dtype=torch.float32)
