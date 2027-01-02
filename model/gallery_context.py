@@ -7,10 +7,12 @@ Given a query embedding (Text EOS) and its top-K candidate image embeddings
   2. Adds learnable Modality Type Embeddings (0 = Text, 1 = Image) and
      optional Rank Embeddings (0 = Text, 1..K = candidate rank, with whole-
      sequence stochastic dropout during training to avoid Rank=1 shortcut).
-  3. Applies LayerNorm + Dropout and runs a lightweight Pre-LN Transformer
-     Encoder over the sequence [query, cand_1, ..., cand_K].
-  4. Projects and L2-normalizes refined embeddings (q', c_1', ..., c_K') to
-     compute contextual cosine scores.
+  3. When Contextual Transformer block (component c) is enabled, applies
+     LayerNorm + lightweight Pre-LN Transformer Encoder over the sequence
+     [query, cand_1, ..., cand_K] followed by Output Projection (Linear initialized
+     near identity) to map refined tokens back into the backbone cosine space.
+  4. L2-normalizes refined embeddings (q', c_1', ..., c_K') to compute
+     contextual cosine scores.
   5. Trains with temperature-scaled listwise Cross-Entropy loss and blends
      base and contextual scores at inference while keeping top-K candidates
      strictly above ranks K+1..N.
@@ -129,10 +131,10 @@ class GalleryContext(nn.Module):
         else:
             self.rank_embed = None
 
-        self.input_norm = nn.LayerNorm(embed_dim)
         self.input_dropout = nn.Dropout(dropout)
 
         if self.use_transformer:
+            self.input_norm = nn.LayerNorm(embed_dim)
             layer = nn.TransformerEncoderLayer(
                 d_model=embed_dim,
                 nhead=8,
@@ -148,13 +150,14 @@ class GalleryContext(nn.Module):
                 norm=nn.LayerNorm(embed_dim),
                 enable_nested_tensor=False,
             )
+            # Output projection head bundled with component (c) (initialized near identity)
+            self.out_proj = nn.Linear(embed_dim, embed_dim)
+            nn.init.eye_(self.out_proj.weight)
+            nn.init.zeros_(self.out_proj.bias)
         else:
+            self.input_norm = None
             self.memory_encoder = None
-
-        # Dedicated projection space initialized near identity
-        self.out_proj = nn.Linear(embed_dim, embed_dim)
-        nn.init.eye_(self.out_proj.weight)
-        nn.init.zeros_(self.out_proj.bias)
+            self.out_proj = None
 
     @property
     def rerank_alpha(self) -> Tensor:
@@ -252,12 +255,21 @@ class GalleryContext(nn.Module):
 
         return seeds
 
+    def _param_device_dtype(
+        self,
+        fallback_device: torch.device,
+        fallback_dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.device, torch.dtype]:
+        first_param = next(self.parameters(), None)
+        if first_param is None:
+            return fallback_device, fallback_dtype
+        return first_param.device, first_param.dtype
+
     def _contextual_scores_batch(
         self, queries: Tensor, candidates: Tensor
     ) -> Tensor:
         """Return contextual cosine scores [B, K] for queries [B, D] and candidates [B, K, D]."""
-        target_device = self.out_proj.weight.device
-        dtype = self.out_proj.weight.dtype
+        target_device, dtype = self._param_device_dtype(queries.device)
 
         q_norm = self._normalize(queries).to(device=target_device, dtype=dtype)
         c_norm = self._normalize(candidates).to(device=target_device, dtype=dtype)
@@ -283,11 +295,15 @@ class GalleryContext(nn.Module):
                 rank_emb = rank_emb * keep_mask
             seq = seq + rank_emb
 
-        seq = self.input_dropout(self.input_norm(seq))
+        if self.input_norm is not None:
+            seq = self.input_norm(seq)
+        seq = self.input_dropout(seq)
         contextual = self.memory_encoder(seq) if self.memory_encoder is not None else seq
 
-        q_prime = self._normalize(self.out_proj(contextual[:, 0]))
-        c_prime = self._normalize(self.out_proj(contextual[:, 1:]))
+        q_out = self.out_proj(contextual[:, 0]) if self.out_proj is not None else contextual[:, 0]
+        c_out = self.out_proj(contextual[:, 1:]) if self.out_proj is not None else contextual[:, 1:]
+        q_prime = self._normalize(q_out)
+        c_prime = self._normalize(c_out)
         ctx_scores = (q_prime.unsqueeze(1) * c_prime).sum(dim=-1).float()
         return ctx_scores
 
@@ -463,7 +479,7 @@ class GalleryContext(nn.Module):
             return (final_similarity, ctx_similarity) if return_ctx else final_similarity
 
         if self.neighbor_k == 0:
-            target_device = self.out_proj.weight.device
+            target_device, _ = self._param_device_dtype(base_similarity.device)
             topk_cfg = self.candidate_topk if eval_topk is None else int(eval_topk)
             k = gallery_count if topk_cfg <= 0 else min(topk_cfg, gallery_count)
             if self.use_transformer:
@@ -585,7 +601,7 @@ class GalleryContext(nn.Module):
 
         gallery_count = gallery_features.shape[0]
         num_queries = text_features.shape[0]
-        target_device = self.out_proj.weight.device
+        target_device, _ = self._param_device_dtype(base_similarity.device)
         topk_cfg = self.candidate_topk if eval_topk is None else int(eval_topk)
         k = gallery_count if topk_cfg <= 0 else min(topk_cfg, gallery_count)
 

@@ -16,6 +16,8 @@ def _fmt_num(val: Optional[float], decimals: int = 3, signed: bool = False) -> s
 
 
 def _format_params(n: int) -> str:
+    if n <= 0:
+        return "0"
     if n >= 1_000_000:
         return f"{n / 1e6:.2f}M"
     return f"{n / 1e3:.1f}K"

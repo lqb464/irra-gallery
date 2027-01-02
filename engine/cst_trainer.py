@@ -137,7 +137,7 @@ def get_args(argv: Optional[List[str]] = None, prog: Optional[str] = None) -> ar
     parser.add_argument("--disable_rank_embed", action="store_true",
                         help="disable learnable rank embeddings (component b)")
     parser.add_argument("--disable_transformer", action="store_true",
-                        help="disable Transformer encoder block (component c); falls back to linear out_proj")
+                        help="disable Contextual Transformer block (component c: input_norm + Transformer + out_proj)")
     parser.add_argument("--rank_embed_dropout", type=float, default=0.5)
     parser.add_argument("--rerank_label_smoothing", type=float, default=0.05)
 

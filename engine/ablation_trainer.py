@@ -1,18 +1,20 @@
-"""Unified 16-config (2^4) Component Ablation for HCR-Rerank (`a=Type, b=Rank, c=Trans, d=EBGR`).
+"""Unified 16-config (2^4) Component Ablation for HCR-Rerank (`a=Type, b=Rank, c=Trans+Proj, d=EBGR`).
 
 Reuses `engine/hcr_trainer.py` training/evaluation helpers so there is zero duplicated loop code:
   - Prebuilds the 20-epoch multi-view cache (`ep_caches`) and `TopKExactRanker` ONCE.
   - Trains `(d) EBGR / B2` (`ce_mil`) ONCE.
-  - Trains the 8 CST variants (`d = OFF`):
-      none, a, b, c, a+b, a+c, b+c, a+b+c
+  - Uses `abl_00_none` = `none (base)` (0 params, no training) as the single baseline row.
+  - Trains the 7 non-empty CST variants (`d = OFF`):
+      a, b, c, a+b, a+c, b+c, a+b+c
+    where component `(c)` bundles `input_norm + 1L Pre-LN Transformer + out_proj (512->512)`.
   - Evaluates the 8 `d = ON` configs:
       abl_08_d       : pure standalone EBGR (`w_old = 0`, `a=0.0` & Sweep)
       abl_09..abl_15 : full 66-pt raw simplex fusion of each CST variant (`a..abc`) + EBGR (`d`)
-                       (also logs `none+d` separately inside `ablation_16_summary.json`).
+                       reporting balanced `w=(0.2, 0.6, 0.2)` as the fixed setting.
 
 Outputs under `--output_dir`:
   - `ablation_16_summary.json` : full metrics + 66-pt summaries for all 16 configs
-  - `ablation_16_table.txt`    : clean timestamp-free ASCII table (uniform borders)
+  - `ablation_16_table.txt`    : clean timestamp-free ASCII table (16 rows, uniform borders)
   - `ablation_16_summary.md`   : thesis-ready Markdown summary table
 """
 
@@ -45,7 +47,7 @@ from utils.hcr_log_format import _fmt_num, _format_params, format_ascii_table
 
 # (run_name, comp_label, use_type (a), use_rank (b), use_trans (c))
 CST_VARIANTS: List[Tuple[str, str, bool, bool, bool]] = [
-    ("abl_00_none", "none", False, False, False),
+    ("abl_00_none", "none (base)", False, False, False),
     ("abl_01_a", "a", True, False, False),
     ("abl_02_b", "b", False, True, False),
     ("abl_03_c", "c", False, False, True),
@@ -92,14 +94,10 @@ def render_ablation_reports(
     ]
     aligns = ["<", "<", ">", ">", ">", ">", ">", ">", ">", ">", "<", "<"]
 
-    ascii_rows: List[List[str]] = [
-        [
-            "Base", "official", "-", "-",
-            _fmt_num(base_m[0]), "+0.000", _fmt_num(base_m[1]), "+0.000",
-            _fmt_num(base_m[3]), "+0.000", "-", "-",
-        ]
-    ]
+    ascii_rows: List[List[str]] = []
     for r in rows:
+        opt_r1_str = "-" if r.get("opt_R1") is None else f"{r['opt_R1']:.3f} ({r['opt_R1_cfg']})"
+        opt_map_str = "-" if r.get("opt_mAP") is None else f"{r['opt_mAP']:.3f} ({r['opt_mAP_cfg']})"
         ascii_rows.append([
             r["run"],
             r["comp"],
@@ -111,16 +109,16 @@ def render_ablation_reports(
             _fmt_num(r["fixed_dR5_at_R1"], signed=True),
             _fmt_num(r["fixed_mAP"]),
             _fmt_num(r["fixed_dmAP"], signed=True),
-            f"{r['opt_R1']:.3f} ({r['opt_R1_cfg']})",
-            f"{r['opt_mAP']:.3f} ({r['opt_mAP_cfg']})",
+            opt_r1_str,
+            opt_map_str,
         ])
 
     header_lines = [
         f"HCR-Rerank 16-Config Component Ablation (2^4) | baseline={baseline} | dataset={ds_name}",
-        "Components: (a) Type Embed | (b) Rank Embed (+drop 0.5) | (c) Transformer (1L Pre-LN) | (d) EBGR / B2 (ce_mil)",
-        "Fixed setting: CST-only -> a=0.2 | EBGR-only -> a=0.0 | HCR (CST+EBGR) -> w=(0.0, 0.5, 0.5) on raw cosine scores",
+        "Components: (a) Type Embed (1.0K) | (b) Rank Embed (+drop 0.5, 5.6K) | (c) Contextual Transformer Block (LN+1L Trans+OutProj, 2.37M) | (d) EBGR / B2 (ce_mil, 593.8K)",
+        "Fixed setting: d=OFF -> a=0.2 | abl_08_d (pure EBGR) -> a=0.0 | d=ON (CST+EBGR) -> balanced w=(0.2, 0.6, 0.2) on raw cosine scores",
         "Metrics: R5@R1 is strict at the best R@1 checkpoint; HCR mAP is measured on map_pair (best_mAP checkpoints).",
-        f"Official Base: R1={base_m[0]:.3f}, R5={base_m[1]:.3f}, R10={base_m[2]:.3f}, mAP={base_m[3]:.3f}, mINP={base_m[4]:.3f}",
+        f"Official Base (abl_00_none): R1={base_m[0]:.3f}, R5={base_m[1]:.3f}, R10={base_m[2]:.3f}, mAP={base_m[3]:.3f}, mINP={base_m[4]:.3f}",
         "",
         format_ascii_table(headers, ascii_rows, col_aligns=aligns),
         "",
@@ -130,22 +128,23 @@ def render_ablation_reports(
     md_lines = [
         f"# Phần 1: Component Ablation `2^4 = 16` cấu hình — `{baseline}` on `{ds_name}`",
         "",
-        "> Thành phần: **`(a)`** Type Embed · **`(b)`** Rank Embed (`drop=0.5`) · **`(c)`** Transformer (`1L Pre-LN`) · **`(d)`** `EBGR / B2` (`ce_mil`).",
-        "> Chuẩn đo: `d=OFF` dùng `a=0.2`; `abl_08_d` là thuần `EBGR` (`a=0.0`); các cấu hình ghép `CST + EBGR` dùng trọng số tĩnh đối xứng **`(0.0, 0.5, 0.5)`** (`raw`) cho cột cố định và quét 66 điểm cho cột Oracle/Sweep.",
+        "> Thành phần: **`(a)`** Type Embed (`1.0K`) · **`(b)`** Rank Embed (`drop=0.5`, `5.6K`) · **`(c)`** Contextual Transformer Block (`Pre-LN + 1L Transformer + Output Proj`, `2.37M`) · **`(d)`** `EBGR / B2` (`ce_mil`, `593.8K`).",
+        "> Chuẩn đo: `abl_00_none` là `none (base)` (`0` params); `d=OFF` dùng `a=0.2`; `abl_08_d` là thuần `EBGR` (`a=0.0`); `d=ON` (`CST + EBGR`) dùng trọng số tĩnh cân bằng **`(0.2, 0.6, 0.2)`** (`raw`) cho cột cố định và quét 66 điểm cho cột Oracle/Sweep.",
         "> Mọi `R@5@R1` đều đo strict tại đúng checkpoint đạt đỉnh `R@1`; `mAP` của nhánh ghép lấy từ cặp checkpoint `best_mAP` (`map_pair`).",
         "",
         "| Run | Thành phần | Params | `ms/q` | Fixed R@1 (Δ) | R@5@R1 (Δ) | Fixed mAP (Δ) | Sweep/Oracle R@1 | Sweep/Oracle mAP |",
         "|---|---|---:|---:|---:|---:|---:|---|---|",
-        f"| `Base` | `official` | - | - | {base_m[0]:.3f} (+0.000) | {base_m[1]:.3f} (+0.000) | {base_m[3]:.3f} (+0.000) | - | - |",
     ]
     for r in rows:
+        opt_r1_md = "-" if r.get("opt_R1") is None else f"{r['opt_R1']:.3f} (`{r['opt_R1_cfg']}`)"
+        opt_map_md = "-" if r.get("opt_mAP") is None else f"{r['opt_mAP']:.3f} (`{r['opt_mAP_cfg']}`)"
         md_lines.append(
             f"| `{r['run']}` | `{r['comp']}` | {_format_params(int(r['params']))} | {r['ms_per_q']:.3f} "
             f"| {r['fixed_R1']:.3f} ({r['fixed_dR1']:+.3f}) "
             f"| {r['fixed_R5_at_R1']:.3f} ({r['fixed_dR5_at_R1']:+.3f}) "
             f"| {r['fixed_mAP']:.3f} ({r['fixed_dmAP']:+.3f}) "
-            f"| {r['opt_R1']:.3f} (`{r['opt_R1_cfg']}`) "
-            f"| {r['opt_mAP']:.3f} (`{r['opt_mAP_cfg']}`) |"
+            f"| {opt_r1_md} "
+            f"| {opt_map_md} |"
         )
     md_text = "\n".join(md_lines) + "\n"
     return ascii_text, md_text
@@ -214,16 +213,17 @@ def _build_fusion_row(
         "comp": comp,
         "params": int(params),
         "ms_per_q": float(ms_per_q),
-        "fixed_R1": float(f50_1["R1"]),
-        "fixed_dR1": float(f50_1["dR1"]),
-        "fixed_R5_at_R1": float(f50_1["R5"]),
-        "fixed_dR5_at_R1": float(f50_1["dR5"]),
-        "fixed_mAP": float(f50_m["mAP"]),
-        "fixed_dmAP": float(f50_m["dmAP"]),
-        "balanced_262_R1": float(f262_1["R1"]),
-        "balanced_262_dR1": float(f262_1["dR1"]),
-        "balanced_262_dR5": float(f262_1["dR5"]),
-        "balanced_262_dmAP": float(f262_m["dmAP"]),
+        "fixed_R1": float(f262_1["R1"]),
+        "fixed_dR1": float(f262_1["dR1"]),
+        "fixed_R5_at_R1": float(f262_1["R5"]),
+        "fixed_dR5_at_R1": float(f262_1["dR5"]),
+        "fixed_mAP": float(f262_m["mAP"]),
+        "fixed_dmAP": float(f262_m["dmAP"]),
+        "sym_50_50_R1": float(f50_1["R1"]),
+        "sym_50_50_dR1": float(f50_1["dR1"]),
+        "sym_50_50_dR5": float(f50_1["dR5"]),
+        "sym_50_50_mAP": float(f50_m["mAP"]),
+        "sym_50_50_dmAP": float(f50_m["dmAP"]),
         "opt_R1": float(oc1["R1"]),
         "opt_R1_cfg": f"{w1[0]:.1f}/{w1[1]:.1f}/{w1[2]:.1f}",
         "opt_mAP": float(ocm["mAP"]),
@@ -359,13 +359,33 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
         train_split, ep_caches, test_cache, exact_ranker, alphas, device,
     )
 
-    # 2. Train 8 CST variants (d=OFF) & evaluate matching d=ON fusions
+    # 2. Record abl_00_none = base (0 params), train 7 non-empty CST variants (d=OFF), & evaluate d=ON fusions
     cst_rows: List[Dict] = []
     fusion_rows: List[Dict] = []
     raw_details: Dict[str, Dict] = {"abl_08_d": b2_summary}
-    none_plus_d: Optional[Dict] = None
 
     for run_name, comp, u_type, u_rank, u_trans in CST_VARIANTS:
+        if run_name == "abl_00_none":
+            base_row = {
+                "run": "abl_00_none",
+                "comp": "none (base)",
+                "params": 0,
+                "ms_per_q": 0.0,
+                "fixed_R1": float(base_m[0]),
+                "fixed_dR1": 0.0,
+                "fixed_R5_at_R1": float(base_m[1]),
+                "fixed_dR5_at_R1": 0.0,
+                "fixed_mAP": float(base_m[3]),
+                "fixed_dmAP": 0.0,
+                "opt_R1": None,
+                "opt_R1_cfg": "-",
+                "opt_mAP": None,
+                "opt_mAP_cfg": "-",
+            }
+            cst_rows.append(base_row)
+            raw_details[run_name] = base_row
+            continue
+
         gc_summary, s_old_a02, s_old_map, _, gc_params, gc_ms = train_old_gc_full(
             args, baseline, ds_name, out_dir / run_name,
             train_split, ep_caches, test_cache, exact_ranker, alphas, device,
@@ -387,13 +407,10 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
             exact_ranker, test_cache["base_topk"], s_old_map, s_b2_map,
             base_m, params=tot_params, ms_per_q=tot_ms, step=0.1,
         )
-        if run_name == "abl_00_none":
-            none_plus_d = _build_fusion_row("aux_none_plus_d", "lin+d", tot_params, tot_ms, r1_pair, map_pair)
-        else:
-            f_name = FUSION_NAMES[run_name]
-            f_comp = f"{comp}+d"
-            fusion_rows.append(_build_fusion_row(f_name, f_comp, tot_params, tot_ms, r1_pair, map_pair))
-            raw_details[f_name] = {"r1_pair": r1_pair, "map_pair": map_pair}
+        f_name = FUSION_NAMES[run_name]
+        f_comp = f"{comp}+d"
+        fusion_rows.append(_build_fusion_row(f_name, f_comp, tot_params, tot_ms, r1_pair, map_pair))
+        raw_details[f_name] = {"r1_pair": r1_pair, "map_pair": map_pair}
 
     all_rows = [*cst_rows, _build_ebgr_row(b2_summary), *fusion_rows]
     ascii_text, md_text = render_ablation_reports(baseline, ds_name, base_m, all_rows)
@@ -403,10 +420,14 @@ def run_ablation(argv: Optional[List[str]] = None, prog: Optional[str] = None) -
     payload = {
         "baseline": baseline,
         "dataset": ds_name,
-        "components": {"a": "Type Embed", "b": "Rank Embed", "c": "Transformer", "d": "EBGR/B2 (ce_mil)"},
+        "components": {
+            "a": "Type Embed",
+            "b": "Rank Embed",
+            "c": "Contextual Transformer Block (Pre-LN + 1L Transformer + Output Proj)",
+            "d": "EBGR/B2 (ce_mil)",
+        },
         "base": {"R1": base_m[0], "R5": base_m[1], "R10": base_m[2], "mAP": base_m[3], "mINP": base_m[4]},
         "rows_16": all_rows,
-        "aux_none_plus_d": none_plus_d,
         "details": raw_details,
     }
     (out_dir / "ablation_16_summary.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
